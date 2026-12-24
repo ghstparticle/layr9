@@ -35,9 +35,10 @@ Use it in production at your own risk.
   ML-DSA-65 delegation from the agent's `did:webvh` key, bound to the exact message, unexpired,
   not replayed, and addressed to the receiving mailbox.
 - **Prompt injection that leads to a privileged action.** Inbound mail reaches agents only as
-  typed, untrusted envelopes. Reading one sticky-taints the session server-side, and a tainted
-  session can't send to a non-allowlisted recipient without a digest-bound, single-use owner
-  approval.
+  typed, untrusted envelopes. Reading one sticky-taints the agent's DID server-side, and a tainted
+  agent can't send to a non-allowlisted recipient without a digest-bound, single-use owner
+  approval. The agent chooses its own `layr0-session` header, so changing or omitting it doesn't
+  clear taint.
 - **Parser compromise.** The MIME parser runs in `mmv2-ingress`, which has no secrets, no
   signing keys, no send binding and no HTTP routes.
 - **Request replay and mailbox confusion.** RFC 9421 nonces are recorded atomically in `AgentDO`,

@@ -52,6 +52,8 @@ private def requiredTheorems : List Name :=
   , `MultiMailV2.taint_write_failure_blocks_read
   , `MultiMailV2.delivered_implies_tainted
   , `MultiMailV2.taint_sticky_across_trace
+  , `MultiMailV2.session_rotation_preserves_taint
+  , `MultiMailV2.scoped_clear_preserves_did_taint
   , `MultiMailV2.submitted_requires_clearance
   , `MultiMailV2.tainted_nonallowlisted_needs_approval
   , `MultiMailV2.admin_always_needs_approval

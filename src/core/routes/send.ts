@@ -14,7 +14,8 @@
  * - Reject `Bcc` (`400`), unsupported non-empty `attachments` (`400`), non-allowlisted headers (`400`),
  *   and CR/LF/NUL or RFC-2047 control-decoding `subject` (`400`).
  * - Single atomic `AgentDO.checkAndReserve(sessionKey, now, preparedDigest, limits)` reading
- *   strictly `.tainted`, deduplicating `'accepted'` (`202 idempotent`), and rejecting in-flight
+ *   strictly `.tainted` (DID-wide, whatever `sessionKey` says), deduplicating `'accepted'`
+ *   (`202 idempotent`), and rejecting in-flight
  *   `'reserved' | 'submitted' | 'queued_for_retry'` with `409 Conflict`.
  * - Refuse emailing approval links to any agent-readable mailbox (`v2MailDomain`, D1 `mailboxes`, or `agent_bindings`) with `500`.
  * - Owner approval notifications are uniformly `X-MM-Proof` v4-signed (`src/core/system-mail.ts`).
@@ -1527,7 +1528,7 @@ export async function handleSendMessage(
   }
 
   // Atomic AgentDO call (P1-2):
-  // - reads strictly `.tainted`
+  // - reads strictly `.tainted`, which is DID-wide: `sessionKey` is audit metadata
   // - returns `existingStatus: "accepted"` -> 202 idempotent (0 tokens spent)
   // - returns `existingStatus: "in_flight"` (`reserved|submitted|queued_for_retry`) -> 409 Conflict (0 tokens spent)
   // - otherwise reserves rate token AND atomically persists `'reserved'` in ONE transactionSync!

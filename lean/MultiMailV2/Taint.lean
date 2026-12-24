@@ -22,6 +22,11 @@ R-T2), proved completely in the Lean kernel using standard axioms only
    leaves coarse DID status tainted (`isEffectiveTainted s' none`).
 8. `taint_sticky_across_trace` (T1): Over any finite trace containing neither
    `ownerClear` nor `expire`, taint on any target remains sticky across the trace.
+9. `session_rotation_preserves_taint` (T1): After a read under any target, and any
+   further trace containing neither `ownerClear` nor `expire`, EVERY target is
+   tainted. An agent cannot shed taint by choosing a fresh `layr0-session`.
+10. `scoped_clear_preserves_did_taint` (T1): `ownerClear (some sid)` leaves every
+   target tainted while `__did_coarse__` is tainted.
 -/
 
 namespace MultiMailV2
@@ -127,13 +132,12 @@ def stepTaint (s : MultiSessionTaintState) (step : TaintStep) : MultiSessionTain
         lastOutcome := none }
 
 /--
-Effective taint status matching `AgentDO.getTaintStatus`:
-- For `some sid`: tainted iff `session:<sid>` OR `__did_unscoped__` is tainted.
-- For `none` (`__did_coarse__`): tainted iff `__did_coarse__` OR ANY scoped session is tainted.
+Effective taint status matching `AgentDO.getTaintStatus(...).tainted`: tainted iff ANY row for
+the agent DID is tainted. The target is ignored on purpose. `layr0-session` is chosen by the
+agent, so the answer must not depend on it.
 -/
-def isEffectiveTainted (s : MultiSessionTaintState) : SessionTarget → Prop
-  | some sid => (s.sessions sid).tainted = true ∨ s.unscoped.tainted = true
-  | none     => s.coarse.tainted = true ∨ ∃ sid, (s.sessions sid).tainted = true
+def isEffectiveTainted (s : MultiSessionTaintState) (_target : SessionTarget) : Prop :=
+  s.coarse.tainted = true ∨ s.unscoped.tainted = true ∨ ∃ sid, (s.sessions sid).tainted = true
 
 /-- Execute a finite trace of transitions from an initial multi-session taint state. -/
 def runTaintTrace (s : MultiSessionTaintState) : List TaintStep → MultiSessionTaintState
@@ -146,12 +150,7 @@ After any successful `readSuccess target` step, `target` is tainted.
 -/
 theorem read_taints (s : MultiSessionTaintState) (target : SessionTarget) (nowSecs ttlSecs : Nat) :
     isEffectiveTainted (stepTaint s (.readSuccess target nowSecs ttlSecs)) target := by
-  cases target with
-  | none =>
-      exact Or.inl rfl
-  | some sid =>
-      left
-      simp [stepTaint, markRecord]
+  cases target <;> exact Or.inl rfl
 
 /--
 Theorem 2 (`scoped_read_taints_coarse`, T1):
@@ -167,7 +166,7 @@ An unscoped read (omitted `layr0-session`, `none`) taints EVERY session `some si
 -/
 theorem unscoped_read_taints_any_session (s : MultiSessionTaintState) (sid : SessionId) (nowSecs ttlSecs : Nat) :
     isEffectiveTainted (stepTaint s (.readSuccess none nowSecs ttlSecs)) (some sid) := by
-  exact Or.inr rfl
+  exact Or.inl rfl
 
 /--
 Theorem 4 (`taint_monotone`, T1):
@@ -179,21 +178,7 @@ theorem taint_monotone (s : MultiSessionTaintState) (step : TaintStep) (target :
     isEffectiveTainted (stepTaint s step) target := by
   cases step with
   | readSuccess readTarget nowSecs ttlSecs =>
-      cases readTarget with
-      | none =>
-          cases target with
-          | none => exact Or.inl rfl
-          | some sid => exact Or.inr rfl
-      | some rsid =>
-          cases target with
-          | none => exact Or.inl rfl
-          | some sid =>
-              rcases hTainted with hScoped | hUnscoped
-              · left
-                by_cases hEq : sid = rsid
-                · simp [stepTaint, markRecord, hEq]
-                · simp [stepTaint, hEq, hScoped]
-              · exact Or.inr hUnscoped
+      cases readTarget <;> exact Or.inl rfl
   | readTaintWriteFailed => exact hTainted
   | agentOtherAction => exact hTainted
   | ownerClear _ _ => exact False.elim (hNotClear trivial)
@@ -268,5 +253,27 @@ theorem taint_sticky_across_trace (s : MultiSessionTaintState) (steps : List Tai
       · intro step hMem
         exact hNoClear step (List.mem_cons_of_mem hd hMem)
       · exact hStep
+
+/--
+Theorem 9 (`session_rotation_preserves_taint`, T1):
+After an envelope read under any target, and any further trace containing neither
+`ownerClear` nor `expire`, EVERY target is tainted, including a session never seen before.
+-/
+theorem session_rotation_preserves_taint (s : MultiSessionTaintState)
+    (readTarget sendTarget : SessionTarget) (nowSecs ttlSecs : Nat) (steps : List TaintStep)
+    (hNoClear : ∀ step ∈ steps, ¬ isClearOrExpire step) :
+    isEffectiveTainted
+      (runTaintTrace (stepTaint s (.readSuccess readTarget nowSecs ttlSecs)) steps) sendTarget :=
+  taint_sticky_across_trace _ steps sendTarget hNoClear
+    (read_taints s readTarget nowSecs ttlSecs)
+
+/--
+Theorem 10 (`scoped_clear_preserves_did_taint`, T1):
+Clearing one scoped session leaves every target tainted while `__did_coarse__` is tainted.
+-/
+theorem scoped_clear_preserves_did_taint (s : MultiSessionTaintState) (sid : SessionId)
+    (target : SessionTarget) (nowSecs : Nat) (hCoarse : s.coarse.tainted = true) :
+    isEffectiveTainted (stepTaint s (.ownerClear (some sid) nowSecs)) target :=
+  Or.inl hCoarse
 
 end MultiMailV2

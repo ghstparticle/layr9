@@ -4,7 +4,7 @@ Email is still the universal external channel for humans and businesses, yet sta
 
 **MultiMail shares its cryptographic identity layer with [`ghstparticle/layr0-core`](https://github.com/ghstparticle/layr0-core).** You do not create a separate identity for email: the same `did:webvh` and ML-DSA-65 identity held inside one local `layr0 agent` custody daemon authenticates direct encrypted `layr0` agent messaging and signs and sends MultiMail v2 emails (`email_list`, `email_read`, `email_send`, `email_status` over `layr0 mcp`), carrying the exact same human-signed `layr0-delegation-v1` and `layr0-approval-v1` authorization chain across both protocols.
 
-Dual-licensed under `MIT OR Apache-2.0`, MultiMail v2 uses native `workerd` WebCrypto ML-DSA-65 with zero third-party runtime crypto dependencies, passes a Lean 4 `KernelAudit` of 1,391 declarations, 468 theorems, and 51 claims with zero `sorry`, and is pre-1.0 without an external security audit (see [SECURITY.md](SECURITY.md) for the threat model, scope limits, and disclosure process).
+Dual-licensed under `MIT OR Apache-2.0`, MultiMail v2 uses native `workerd` WebCrypto ML-DSA-65 with zero third-party runtime crypto dependencies, passes a Lean 4 `KernelAudit` of 1,453 declarations, 488 theorems, and 57 claims with zero `sorry`, and is pre-1.0 without an external security audit (see [SECURITY.md](SECURITY.md) for the threat model, scope limits, and disclosure process).
 
 ## Quickstart
 
@@ -70,7 +70,7 @@ Approving pending sends, updating policy, and clearing taint are owner-only oper
 MultiMail v2 makes two enforceable guarantees:
 
 1. **Verifiable agent authorship without trusting the operator.** Every outbound message carries an `X-MM-Proof` v4 header bundle containing an ML-DSA-65 service claim and the agent's ML-DSA-65 delegation bound to the exact message (`X-MM-Msg-Id`, `From`, sorted `To`/`Cc`, decoded `Subject`, `iat`, and an `mm-body-v1` digest of the decoded MIME leaves). Identities are `did:webvh` DIDs. Any recipient can verify a message offline with [`layr0 verify mm-proof`](#verifying-an-eml-file).
-2. **Server-side prompt-injection containment.** Inbound email reaches agents only as typed, untrusted data envelopes. Reading inbound mail sticky-taints the agent's server-side session in `AgentDO` before returning message data. A tainted session cannot send to a non-allowlisted recipient without a digest-bound, single-use owner approval enforced server-side.
+2. **Server-side prompt-injection containment.** Inbound email reaches agents only as typed, untrusted data envelopes. Reading inbound mail sticky-taints the agent's DID in `AgentDO` before returning message data. The agent-chosen `layr0-session` header is correlation metadata, so changing it does not clear taint. A tainted agent cannot send to a non-allowlisted recipient without a digest-bound, single-use owner approval enforced server-side.
 
 MultiMail v2 splits mail handling across two Cloudflare Workers (`mmv2-ingress` and `mmv2-core`) that share no secrets, backed by SQLite Durable Objects (`MailboxDO`, `AgentDO`), D1 (`mmv2-config`), R2 (`mmv2-raw`, `mmv2-quarantine`), and Queues. All Cloudflare resources are dedicated and prefixed `mmv2-*`.
 
@@ -154,9 +154,9 @@ Every gate below runs locally (and in CI on repositories with Actions enabled) w
 
 | Layer | Gate command | Verified result |
 |---|---|---|
-| Lean 4 kernel (`v4.29.0`, zero Mathlib) | `(cd lean && lake build && lake env lean KernelAudit.lean)` | **1,391** `MultiMailV2` declarations (**468** theorems, **51** required claims) across 8 modules (`Canon`, `Chunks`, `Proof`, `Tier`, `Replay`, `Taint`, `SendGate`, `DelegationApproval`). Zero `sorry`, zero `native_decide`, standard axioms only (`propext`, `Classical.choice`, `Quot.sound`). |
+| Lean 4 kernel (`v4.29.0`, zero Mathlib) | `(cd lean && lake build && lake env lean KernelAudit.lean)` | **1,453** `MultiMailV2` declarations (**488** theorems, **57** required claims) across 8 modules (`Canon`, `Chunks`, `Proof`, `Tier`, `Replay`, `Taint`, `SendGate`, `DelegationApproval`). Zero `sorry`, zero `native_decide`, standard axioms only (`propext`, `Classical.choice`, `Quot.sound`). |
 | SendGate table parity | `(cd lean && lake env lean PrintSendGateTable.lean \| diff -u generated/send-gate-table.json -)` | Exhaustive **96/96** (`2^5 x 3`) decision table byte-identical to `lean/generated/send-gate-table.json` and mirrored by `test/core/send.policy.test.ts`. |
-| Theorem-to-test cross-links | `bun run check:claims` | All **51** required Lean theorems in [`lean/CLAIMS.md`](lean/CLAIMS.md) matched to Lean source lines and Vitest test names. |
+| Theorem-to-test cross-links | `bun run check:claims` | All **57** required Lean theorems in [`lean/CLAIMS.md`](lean/CLAIMS.md) matched to Lean source lines and Vitest test names. |
 | Real-`workerd` + CLI tests | `bun run test` | **275** passing tests across **22** files: **209** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **62** core tests (SQLite Durable Objects, D1, R2, Queues) + **4** script CLI guard tests. |
 | Cross-language golden vectors | `bun run check:vectors` | SHA-256 lock verified on 4 `layr0-core` vector files (`mm_body_v1`, `subject_decode`, `v4_valid`, `v4_negative`), plus `delegation-approval-v1.json` exercised in `test/proof/delegation-v1.test.ts`. |
 | Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (94 modules, 469 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |

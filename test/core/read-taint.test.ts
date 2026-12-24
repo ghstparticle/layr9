@@ -4,8 +4,8 @@
  * - Real D1 `CONFIG_DB` (`migrations/d1/0001_config.sql`)
  * - RFC 9421 ML-DSA-65 Read API (`GET /v2/mailboxes/:addr/messages`, `.../:id`)
  * - P1-1: Exact `t = expires + 300` replay rejected (`401 REPLAY_DETECTED`)
- * - P1-2: Scoped read taints BOTH `session:<id>` AND `__did_coarse__`; unscoped read taints
- *         BOTH `__did_coarse__` AND EVERY scoped session (`__did_unscoped__`)
+ * - P1-2: Any read, scoped or unscoped, taints the whole agent DID: every `layr0-session`
+ *         value and requests that omit it
  * - P2-1: Pre-fetch D1 binding check blocks outbound DID fetches for unbound/unknown DIDs
  * - P2-2: 300s DID cache TTL matches RFC 9421 clock skew bound
  * - P3: Cross-mailbox envelope check in `DurableObjectMailboxReader`, generic error text,
@@ -137,9 +137,14 @@ describe("mmv2-core Worker, real SQLite AgentDO, D1 bindings & Read API (workerd
     expect(statusCoarse.tainted).toBe(true);
     expect(statusCoarse.coarseTainted).toBe(true);
 
-    // Distinct scoped session B remains untainted (scoped reads do not taint other scoped sessions).
+    // A session B the agent never read under is tainted too. Its own row stays clean, so the
+    // record still shows which session did the reading.
     const statusB = await stub.getTaintStatus(formatAgentSessionKey(sessB), baseTime);
-    expect(statusB.tainted).toBe(false);
+    expect(statusB.tainted).toBe(true);
+    expect(statusB.sessionTainted).toBe(false);
+    expect(statusB.unscopedTainted).toBe(false);
+    expect(statusB.taintedAt).toBe(baseTime);
+    expect(statusB.expiresAt).toBe(baseTime + 86_400);
   });
 
   it("unscoped_read_taints_any_session: read without layr0-session taints coarse status and every session", async () => {
@@ -495,7 +500,8 @@ describe("mmv2-core Worker, real SQLite AgentDO, D1 bindings & Read API (workerd
       formatAgentSessionKey("01JFMV2SESS000000000000099"),
       currentNow,
     );
-    expect(otherStatus.tainted).toBe(false);
+    expect(otherStatus.tainted).toBe(true);
+    expect(otherStatus.sessionTainted).toBe(false);
   });
 
   it("only_owner_clears: only ownerClearTaint or session expiry clears taint; agent has no clear route", async () => {
@@ -559,10 +565,27 @@ describe("mmv2-core Worker, real SQLite AgentDO, D1 bindings & Read API (workerd
     const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agent.did));
     expect((await stub.getTaintStatus(sessionKey, baseTime + 60)).tainted).toBe(true);
 
-    // Explicit owner clear on scoped session clears sessionKey.
+    // Clearing one session's row leaves the DID tainted through `__did_coarse__`.
     const cleared = await stub.ownerClearTaint(sessionKey, ownerDid, baseTime + 120);
     expect(cleared.cleared).toBe(true);
-    expect((await stub.getTaintStatus(sessionKey, baseTime + 121)).tainted).toBe(false);
+    const afterScopedClear = await stub.getTaintStatus(sessionKey, baseTime + 121);
+    expect(afterScopedClear.sessionTainted).toBe(false);
+    expect(afterScopedClear.tainted).toBe(true);
+
+    // Once the owner has cleared the DID rows as well, nothing is left tainted.
+    await stub.ownerClearTaint(COARSE_DID_SESSION_KEY, ownerDid, baseTime + 122);
+    expect((await stub.getTaintStatus(sessionKey, baseTime + 123)).tainted).toBe(false);
+    expect((await stub.getTaintStatus(COARSE_DID_SESSION_KEY, baseTime + 123)).tainted).toBe(false);
+
+    // The reverse order: with only the DID rows cleared, a still-tainted session row keeps every
+    // other session tainted, so rotating `layr0-session` cannot exploit a partial clear.
+    const partialKey = formatAgentSessionKey("01JFMV2SESS000000000000010");
+    const freshKey = formatAgentSessionKey("01JFMV2SESS000000000000011");
+    await stub.markTainted(partialKey, baseTime + 130, 60);
+    await stub.ownerClearTaint(COARSE_DID_SESSION_KEY, ownerDid, baseTime + 131);
+    expect((await stub.getTaintStatus(freshKey, baseTime + 132)).tainted).toBe(true);
+    await stub.ownerClearTaint(partialKey, ownerDid, baseTime + 133);
+    expect((await stub.getTaintStatus(freshKey, baseTime + 134)).tainted).toBe(false);
 
     // Re-taint a second session and verify clean expiry when now >= expires_at.
     const expSessionKey = formatAgentSessionKey("01JFMV2SESS000000000000009");

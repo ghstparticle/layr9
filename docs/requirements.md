@@ -19,7 +19,7 @@ recipient-verifiable operator of record**.
    offline. The proof covers the agent's ML-DSA-65 key, its delegation, the service attestation
    and a hash of the exact message.
 2. **Inbound mail is data, never instructions.** Every inbound message reaches an agent as an
-   `UntrustedEmailEnvelope`, and reading one taints the session.
+   `UntrustedEmailEnvelope`, and reading one taints the agent's DID.
 3. **Graduated autonomy, enforced server-side.** Gating doesn't depend on the agent behaving.
    Delegation, recipient policy, rate limits and taint-to-approval are enforced on every send.
 4. **One identity stack.** Agents use the `layr0` binary (`layr0 agent`, `layr0 mcp`). There's no
@@ -130,17 +130,22 @@ bindings can't.
 
 ### Taint and capabilities (R-T)
 
-- **R-T1. Taint source.** Fetching any envelope through the API taints the fetching agent's session.
-  A session is `(agent DID, session_id)`, where `session_id` is an RFC 9421 covered component
-  (`layr0-session`). A request without one falls back to taint keyed on the DID alone.
+- **R-T1. Taint source.** Fetching any envelope through the API taints the fetching agent's DID.
+  Every later request from that DID is tainted, whatever `layr0-session` it carries. `layr0-session`
+  is an optional RFC 9421 covered component that the agent picks and signs with its own key, so it's
+  recorded for correlation and audit only. It could become a taint boundary only if a trusted
+  orchestrator, separate from the agent, attested it; no such attestation exists today. Taint on one
+  agent DID never affects another.
 - **R-T2. Taint is sticky and server-side.** It's kept in `AgentDO` and clears only on an explicit
-  owner action or session expiry. The server never relies on the agent to report its own taint.
+  owner action or taint expiry (`taint_ttl_secs`). A DID stays tainted while any of its taint rows
+  is, so clearing a single session doesn't clear the DID. The server never relies on the agent to
+  report its own taint.
 - **R-T3. Identity never comes from transport.** No tier, DKIM pass or DMARC pass grants a capability.
   `verified_agent_mldsa65` means "this agent sent it", not "this content is an instruction".
 - **R-T4. Privileged actions (server-enforced).** Every privileged action passes `authorize(ctx)`. It's
   allowed iff (a) a valid delegation covers the action's `cmd` and `pol.from` is the mailbox, **and**
   (b) one of these holds:
-  - (i) the session is untainted;
+  - (i) the agent DID is untainted;
   - (ii) it's a send whose every recipient is on the owner's allowlist and within rate limits;
   - (iii) an unexpired human approval exists for this exact request digest.
   Policy edits, agent binding and delegation acceptance always need (iii).
@@ -149,7 +154,7 @@ bindings can't.
   carry a MAC and a short TTL, and confirm on POST, never GET.
 - **R-T6. Client side (Layr0).** `layr0 agent` refuses out-of-policy delegation issuance, and
   `layr0 mcp` wraps envelopes as untrusted data. MultiMail assumes both may be bypassed and
-  enforces R-T4 regardless.
+  enforces R-T4 regardless. An agent that rotates or omits `layr0-session` stays tainted (R-T1).
 
 ### Outbound (R-O)
 

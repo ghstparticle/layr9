@@ -1205,6 +1205,8 @@ export async function verifyHttpSignatureOnMessage(
     });
   }
 
+  // `layr0-session` is chosen by the agent and signed only with the agent's own key. It is
+  // correlation metadata: nothing may use it to decide that a request is untainted.
   const sessionHeaderRes = getCombinedHeaderValue(headerMap, "layr0-session");
   if (!sessionHeaderRes.ok) {
     return sessionHeaderRes;

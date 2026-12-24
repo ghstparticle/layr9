@@ -6,16 +6,15 @@
  *    `INSERT ... ON CONFLICT DO NOTHING RETURNING 1` with hardened retention
  *    `min(now + 24h, max(now + 121s, (expires + 305) * 1000))` and strict
  *    `exp < nowMs` purging so exact `t = expires + 300` replays are impossible.
- * 2. Sticky server-side multi-session + coarse DID taint tracking (`sessions` table):
+ * 2. Sticky server-side taint tracking, enforced per agent DID (`sessions` table):
  *    - Scoped read (`session:<id>`): atomically marks BOTH `session:<id>` AND
  *      `__did_coarse__` tainted in a single `transactionSync`.
  *    - Unscoped read (omitted `layr0-session`): atomically marks BOTH
  *      `__did_coarse__` AND `__did_unscoped__` tainted in a single `transactionSync`.
- *    - `getTaintStatus`:
- *      * for `__did_coarse__`: tainted iff `__did_coarse__` OR ANY unexpired
- *        tainted session row exists;
- *      * for `session:<id>`: tainted iff `session:<id>` OR `__did_unscoped__`
- *        is unexpired and tainted.
+ *    - `getTaintStatus` / `checkAndReserve`: `.tainted` is true iff ANY unexpired
+ *      tainted row exists for this DID, whichever session is asked about.
+ *      `layr0-session` is chosen and signed by the agent alone, so it is audit
+ *      metadata and never a taint boundary.
  *    - `ownerClearTaint`: clears taint ONLY via an explicit owner-authorized
  *      internal/approval RPC path (NEVER exposed on any agent HTTP route).
  * 3. Token-bucket rate-limit storage (`rate_buckets` table) ready for PR3b.
@@ -41,8 +40,8 @@ export const COARSE_DID_SESSION_KEY = "__did_coarse__";
 
 /**
  * Unscoped DID-level taint key marked when an authenticated caller omits
- * `layr0-session` (R-T1 coarse DID fallback that conservatively taints all
- * sessions for that DID until cleared or expired).
+ * `layr0-session`. Kept separate from `__did_coarse__` so the record shows that
+ * an unscoped read happened.
  */
 export const UNSCOPED_DID_SESSION_KEY = "__did_unscoped__";
 
@@ -396,72 +395,30 @@ export class AgentDO extends DurableObject<unknown> {
 
     const sessionRow = this.selectSessionRow(sessionId);
     const sessionTainted = sessionRow !== null && sessionRow.tainted === 1;
+    const unscopedRow = this.selectSessionRow(UNSCOPED_DID_SESSION_KEY);
 
-    const unscopedRow =
-      sessionId === UNSCOPED_DID_SESSION_KEY
-        ? sessionRow
-        : this.selectSessionRow(UNSCOPED_DID_SESSION_KEY);
-    const unscopedTainted = unscopedRow !== null && unscopedRow.tainted === 1;
-
-    if (sessionId === COARSE_DID_SESSION_KEY) {
-      // Coarse DID check: tainted if __did_coarse__ OR ANY unexpired tainted session row exists.
-      const anyRows = this.ctx.storage.sql
-        .exec(
-          `SELECT session_id, tainted, tainted_at, expires_at, cleared_by, cleared_at
-           FROM sessions
-           WHERE tainted = 1 AND expires_at > ?
-           ORDER BY expires_at DESC
-           LIMIT 1`,
-          nowInt,
-        )
-        .toArray();
-      const firstAny = anyRows[0];
-      const anyTaintedRow = firstAny !== undefined ? parseSessionRow(firstAny) : null;
-      const coarseTainted = sessionTainted || anyTaintedRow !== null;
-      const effectiveRow = sessionTainted ? sessionRow : anyTaintedRow ?? sessionRow;
-
-      return {
-        sessionId,
-        tainted: coarseTainted,
-        sessionTainted,
-        coarseTainted,
-        unscopedTainted,
-        taintedAt: effectiveRow?.taintedAt ?? null,
-        expiresAt: effectiveRow?.expiresAt ?? null,
-        clearedBy: sessionRow?.clearedBy ?? null,
-        clearedAt: sessionRow?.clearedAt ?? null,
-      };
-    }
-
-    if (sessionId === UNSCOPED_DID_SESSION_KEY) {
-      const coarseRow = this.selectSessionRow(COARSE_DID_SESSION_KEY);
-      const coarseTainted = (coarseRow !== null && coarseRow.tainted === 1) || unscopedTainted;
-      return {
-        sessionId,
-        tainted: unscopedTainted,
-        sessionTainted: unscopedTainted,
-        coarseTainted,
-        unscopedTainted,
-        taintedAt: unscopedRow?.taintedAt ?? null,
-        expiresAt: unscopedRow?.expiresAt ?? null,
-        clearedBy: unscopedRow?.clearedBy ?? null,
-        clearedAt: unscopedRow?.clearedAt ?? null,
-      };
-    }
-
-    // Scoped session (`session:<id>`): tainted iff `session:<id>` OR `__did_unscoped__` is tainted.
-    const coarseRow = this.selectSessionRow(COARSE_DID_SESSION_KEY);
-    const coarseTainted =
-      (coarseRow !== null && coarseRow.tainted === 1) || sessionTainted || unscopedTainted;
-    const effectiveTainted = sessionTainted || unscopedTainted;
-    const effectiveRow = sessionTainted ? sessionRow : unscopedTainted ? unscopedRow : sessionRow;
+    // Any tainted row taints the whole DID. The agent chooses its own `layr0-session`, so a
+    // per-session answer here would let it shed taint by sending a fresh value.
+    const firstTainted = this.ctx.storage.sql
+      .exec(
+        `SELECT session_id, tainted, tainted_at, expires_at, cleared_by, cleared_at
+         FROM sessions
+         WHERE tainted = 1 AND expires_at > ?
+         ORDER BY expires_at DESC
+         LIMIT 1`,
+        nowInt,
+      )
+      .toArray()[0];
+    const didTainted = firstTainted !== undefined;
+    const effectiveRow =
+      sessionTainted || firstTainted === undefined ? sessionRow : parseSessionRow(firstTainted);
 
     return {
       sessionId,
-      tainted: effectiveTainted,
+      tainted: didTainted,
       sessionTainted,
-      coarseTainted,
-      unscopedTainted,
+      coarseTainted: didTainted,
+      unscopedTainted: unscopedRow !== null && unscopedRow.tainted === 1,
       taintedAt: effectiveRow?.taintedAt ?? null,
       expiresAt: effectiveRow?.expiresAt ?? null,
       clearedBy: sessionRow?.clearedBy ?? null,
@@ -473,11 +430,11 @@ export class AgentDO extends DurableObject<unknown> {
    * Read current server-side taint status for `sessionId` at `nowUnixSecs`.
    * Auto-expires stale rows cleanly when `nowUnixSecs >= expires_at`.
    *
-   * Semantics (R-T1 / R-T2 / P1-2):
-   * - For `__did_coarse__`: tainted iff `__did_coarse__` OR ANY unexpired tainted
-   *   session row exists for this agent DID.
-   * - For `session:<id>`: tainted iff `session:<id>` OR `__did_unscoped__` is
-   *   unexpired and tainted.
+   * Semantics (R-T1 / R-T2):
+   * - `tainted` and `coarseTainted`: true iff ANY unexpired tainted row exists for
+   *   this agent DID. The same for every `sessionId`.
+   * - `sessionTainted` and `unscopedTainted`: whether that one row is tainted
+   *   (observability only).
    */
   public getTaintStatus(sessionId: string, nowUnixSecs: number): TaintStatusResult {
     if (sessionId.length === 0 || !Number.isFinite(nowUnixSecs)) {
@@ -573,8 +530,8 @@ export class AgentDO extends DurableObject<unknown> {
   }
 
   /**
-   * Atomically read effective session taint (`.tainted`, NEVER `.coarseTainted`
-   * directly for scoped sessions), check send idempotency for `preparedDigest`,
+   * Atomically read effective DID-wide taint (`.tainted`, NEVER the per-row
+   * `.sessionTainted`), check send idempotency for `preparedDigest`,
    * reserve 1 token from the hourly and daily rate buckets, and persist status
    * `'reserved'` in ONE DO `transactionSync` (P1-2).
    *
@@ -605,7 +562,7 @@ export class AgentDO extends DurableObject<unknown> {
     const dayRefill = maxDay / 86400;
 
     return this.ctx.storage.transactionSync(() => {
-      // PR3a P3-1: ALWAYS read `.tainted` (never `.coarseTainted` directly for scoped sessions).
+      // ALWAYS read `.tainted`: `.sessionTainted` covers only the agent-chosen session row.
       const taintStatus = this.evaluateTaintStatusInTx(sessionKey, nowInt);
 
       const existing = this.selectSendIdempotency(preparedDigest);
@@ -803,6 +760,8 @@ export class AgentDO extends DurableObject<unknown> {
    *
    * Clearing `__did_coarse__` clears both `__did_coarse__` and `__did_unscoped__`
    * (leaving any independently tainted scoped sessions intact until individually cleared or expired).
+   * The DID stays tainted while ANY row is, so clearing an agent fully means clearing
+   * `__did_coarse__` and every tainted `session:<id>`.
    */
   public ownerClearTaint(
     sessionId: string,

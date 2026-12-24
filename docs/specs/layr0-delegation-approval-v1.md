@@ -252,7 +252,7 @@ Existing `X-MM-Proof` v4 email bundles (`COSE_Sign1` + CBOR UCAN delegation in `
 | `layr0-delegation-v1` leaf `subject` | Authenticated `agent_did` (`did:webvh`) in D1 `agent_bindings` |
 | Scope `email:send:<mailbox>` | UCAN `cmd = "/email/send"` + `pol = [["==", ".from", "<mailbox>"]]` (enforcing `expires_at - not_before <= 86,400 s` when bridged to email) |
 | Scope `max_per_hour` / `max_per_day` | `AgentDO` SQLite rate buckets (`send:hour:<mailbox>`, `send:day:<mailbox>`) |
-| Scope `requires_approval: true` (or tainted session) | `SendGate.authorize` → `pendingApproval` |
+| Scope `requires_approval: true` (or tainted agent DID) | `SendGate.authorize` → `pendingApproval` |
 | `layr0-approval-v1` (`action_kind = "email:send"`) | Cryptographic human-owner approval for canonical `email-send-action-v1` digest (satisfies `SendGate` `approvalForDigestValid = true` via sealed `ConsumedOwnerApprovalV1`) |
 | `layr0-approval-v1.nonce` | Atomic single-use consumption in D1 `owner_approval_nonces` (`migrations/d1/0003_owner_approval_nonces.sql`), recorded ONLY AFTER ML-DSA-65 verification succeeds |
 
