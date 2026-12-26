@@ -1,10 +1,10 @@
 /**
- * Exhaustive 96/96 Lean ↔ TypeScript decision-table parity tests for `authorize(ctx)`
- * (`src/policy/authorize.ts` vs `lean/MultiMailV2/SendGate.lean`).
+ * Exhaustive 96/96 decision-table tests for `authorize(ctx)`
+ * (`src/policy/authorize.ts` vs the expected table in `send-gate-table.json`).
  */
 
 import { describe, expect, it } from "vitest";
-import sendGateTableJson from "../../lean/generated/send-gate-table.json";
+import sendGateTableJson from "./send-gate-table.json";
 import {
   authorize,
   type ActionClass,
@@ -12,19 +12,19 @@ import {
   type PolicyDecision,
 } from "../../src/policy/authorize.ts";
 
-interface LeanDecisionRow extends AuthorizeContext {
+interface ExpectedDecisionRow extends AuthorizeContext {
   readonly decision: PolicyDecision;
 }
 
-function parseLeanTable(raw: unknown): readonly LeanDecisionRow[] {
+function parseDecisionTable(raw: unknown): readonly ExpectedDecisionRow[] {
   if (!Array.isArray(raw)) {
-    throw new Error("Expected Lean decision table JSON to be an array");
+    throw new Error("Expected decision table JSON to be an array");
   }
-  const rows: LeanDecisionRow[] = [];
+  const rows: ExpectedDecisionRow[] = [];
   for (const rawEntry of raw) {
     const entry: unknown = rawEntry;
     if (entry === null || typeof entry !== "object") {
-      throw new Error("Invalid row in Lean decision table");
+      throw new Error("Invalid row in decision table");
     }
     const rec: Record<string, unknown> = Object.fromEntries(Object.entries(entry));
     const delegationValid = rec["delegationValid"];
@@ -46,7 +46,7 @@ function parseLeanTable(raw: unknown): readonly LeanDecisionRow[] {
         decision !== "deny" &&
         decision !== "deferred")
     ) {
-      throw new Error("Malformed Lean decision table row");
+      throw new Error("Malformed decision table row");
     }
     rows.push({
       delegationValid,
@@ -61,14 +61,14 @@ function parseLeanTable(raw: unknown): readonly LeanDecisionRow[] {
   return rows;
 }
 
-describe("Policy Decision Engine (`src/policy/authorize.ts`) ↔ Lean `SendGate.lean` Parity", () => {
-  const leanRows = parseLeanTable(sendGateTableJson);
+describe("Policy Decision Engine (`src/policy/authorize.ts`) ↔ expected decision table", () => {
+  const expectedRows = parseDecisionTable(sendGateTableJson);
 
-  it("matches all 96/96 (2^5 * 3) combinations from Lean SendGate.lean exactly", () => {
-    expect(leanRows).toHaveLength(96);
+  it("matches all 96/96 (2^5 * 3) combinations in the expected decision table exactly", () => {
+    expect(expectedRows).toHaveLength(96);
 
     const seenKeys = new Set<string>();
-    for (const row of leanRows) {
+    for (const row of expectedRows) {
       const key = JSON.stringify([
         row.delegationValid,
         row.actionClass,

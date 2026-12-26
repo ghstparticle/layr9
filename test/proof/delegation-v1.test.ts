@@ -262,7 +262,7 @@ describe("layr0-delegation-v1 & layr0-approval-v1 golden vectors (cross-language
   });
 });
 
-describe("layr0-delegation-v1 & layr0-approval-v1 formal claim mirrors & adversarial suite", () => {
+describe("layr0-delegation-v1 & layr0-approval-v1 invariant & adversarial suite", () => {
   it("scope_attenuates_trans: preorder transitivity holds across capability, approval, monetary, and rate bounds (fast-check)", () => {
     const capArb = fc.oneof(
       fc.constant("email:*"),

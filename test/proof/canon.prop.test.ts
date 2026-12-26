@@ -1,6 +1,5 @@
 /**
- * `fast-check` property-based tests mirroring the Lean 4 theorems in
- * `lean/MultiMailV2/{Canon,Chunks}.lean`:
+ * `fast-check` property-based tests for canonicalization and chunking:
  * - Injectivity of `buildCanonicalMessagePreimageV4` (`canon_fields_injective`)
  * - `To` and `Cc` multiset order invariance (`canon_to_order_invariant`, `canon_cc_order_invariant`)
  * - Chunk reassembly round-trip & single-mutation rejection (`reassemble_accept_iff_exact`)

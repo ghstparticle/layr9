@@ -1,7 +1,7 @@
 /**
- * Security & formal-model parity tests for:
+ * Security tests for:
  * - `src/ingress/auth-results.ts` (RFC 8601 index-0-only parser)
- * - `src/ingress/tier.ts` (1-to-1 mirror of `lean/MultiMailV2/Tier.lean`)
+ * - `src/ingress/tier.ts` (pure trust-tier classifier)
  * - `src/ingress/stream.ts` (capped raw stream reader aborting lying `rawSize`)
  */
 
@@ -166,7 +166,7 @@ describe("RFC 8601 Authentication-Results index-0-only parser (R-I4)", () => {
   });
 });
 
-describe("Trust-tier classifier (mirrors lean/MultiMailV2/Tier.lean 1-to-1)", () => {
+describe("Trust-tier classifier (R-I7)", () => {
   const rcpt = mustMailbox("bob@agents.multimail.dev");
   const boundTo = [mustAddr("bob@agents.multimail.dev")];
   const otherBound = [mustAddr("carol@agents.multimail.dev")];

@@ -1,8 +1,7 @@
 # MultiMail v2: Design Requirements
 
-This is the design baseline MultiMail v2 was built against. Source comments and Lean models
-cite its requirement IDs (`R-I*`, `R-T*`, `R-O*`, `R-X*`, `R-C*`, `R-E*`). Where the shipped code
-differs, the code, the [README](../README.md) and [`lean/CLAIMS.md`](../lean/CLAIMS.md) win. Items
+This is the design baseline MultiMail v2 was built against. Source comments cite its requirement IDs (`R-I*`, `R-T*`, `R-O*`, `R-X*`, `R-C*`, `R-E*`). Where the shipped code
+differs, the code and the [README](../README.md) win. Items
 that aren't implemented yet are marked *(not yet implemented)*.
 
 `INV-*` identifiers refer to the invariants in the Layr0 Agent Identity v2 specification in
@@ -107,7 +106,7 @@ bindings can't.
     ignore the proof, set the tier to `unverified_external`, add the `proof_replay` taint flag, and
     write an audit event.
   - The first-seen check is a single atomic statement inside the mailbox's Durable Object.
-- **R-I7. Trust tier (a state machine, modelled in Lean).** Exactly one of:
+- **R-I7. Trust tier (a state machine).** Exactly one of:
   - `verified_agent_mldsa65`: the proof is valid (R-I5), it isn't a replay (R-I6), it was received
     at or before `exp + 300`, and the envelope's `RCPT TO` is a bound recipient (`To` or `Cc`).
   - `verified_domain_dkim`: not the above, Cloudflare's first Authentication-Results reports
@@ -209,10 +208,8 @@ bindings can't.
 3. **Tests.** Golden vectors pinned to layr0-core, real-`workerd` integration with D1, DO, R2 and
    Queues, and property tests on parsing, decoding and chunking. *(A Rust↔workerd differential CI job
    and Stryker mutation testing are not yet implemented.)*
-4. **Formal.** Lean 4 models with zero `sorry`, a kernel axiom audit, and `CLAIMS.md` with T1/T2/T3 tiers.
-5. **Runtime.** Fail-closed checks at every typestate edge, a deterministic injection corpus in CI,
+4. **Runtime.** Fail-closed checks at every typestate edge, a deterministic injection corpus in CI,
    and a hash-chained, append-only audit log per mailbox. *(Daily ML-DSA-signed audit checkpoints
    are not yet implemented.)*
-6. **CI.** Lockfile and toolchain pinning, a Lean build plus kernel audit, the vector-pin check and
-   import-boundary checks.
-7. **Review.** An independent code review before every merge.
+5. **CI.** Lockfile and toolchain pinning, the vector-pin check and import-boundary checks.
+6. **Review.** An independent code review before every merge.

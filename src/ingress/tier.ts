@@ -1,8 +1,8 @@
 /**
  * Stage 6 of the inbound typestate pipeline (`Tiered`) & pure `computeTier`
- * classifier mirroring `lean/MultiMailV2/Tier.lean` 1-to-1 (R-I7).
+ * classifier (R-I7).
  *
- * Security invariants (proved in `lean/MultiMailV2/Tier.lean`):
+ * Security invariants (tested in `test/ingress/tier-and-auth.test.ts`):
  * - `verified_agent_mldsa65`: proof valid ∧ ¬replay ∧ `now <= exp + 300` ∧
  *   envelope `RCPT TO` ∈ bound `(To ∪ Cc)`.
  * - `verified_domain_dkim`: ¬proofPresent ∧ CF first-AR (`mx.cloudflare.net`)
@@ -82,7 +82,7 @@ function isRcptBound(rcptTo: MailboxAddr, boundRecipients: readonly AddrSpec[]):
 }
 
 /**
- * Pure trust-tier & taint-flag classifier mirroring `lean/MultiMailV2/Tier.lean` 1-to-1.
+ * Pure trust-tier & taint-flag classifier (R-I7).
  */
 export function computeTier(inputs: ComputeTierInputs): ComputedTier {
   const flags: TaintFlag[] = [];

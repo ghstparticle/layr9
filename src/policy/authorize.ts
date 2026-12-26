@@ -1,9 +1,8 @@
 /**
  * Pure policy authorization decision engine (`R-T4`).
  *
- * Mirrors `lean/MultiMailV2/SendGate.lean` (`MultiMailV2.authorize`) bit-for-bit.
  * All 96 (`2^5 * 3`) input combinations are exhaustively checked against the
- * Lean-generated JSON decision table (`lean/generated/send-gate-table.json`).
+ * expected decision table in `test/core/send-gate-table.json`.
  */
 
 export type ActionClass = "send" | "admin" | "release_attachment";
@@ -22,7 +21,7 @@ export type PolicyDecision = "allow" | "pending_approval" | "deny" | "deferred";
 /**
  * Evaluate the MultiMail v2 server-enforced send/capability gate.
  *
- * Exact precedence (verified 96/96 against `MultiMailV2.SendGate.authorize`):
+ * Exact precedence (tested 96/96 in `test/core/send.policy.test.ts`):
  * 1. `!delegationValid` -> `"deny"` (regardless of every other input).
  * 2. `!withinRateLimit` -> `"deferred"` (rate limit applies to every row).
  * 3. `actionClass === "admin"` -> `approvalForDigestValid ? "allow" : "pending_approval"`.

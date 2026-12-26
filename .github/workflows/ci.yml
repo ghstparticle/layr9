@@ -41,6 +41,3 @@ jobs:
 
       - name: Full unit, negative, and property test suite (real workerd)
         run: bun run test
-
-      - name: Verify Lean CLAIMS.md theorem-to-test cross-links
-        run: bun run check:claims

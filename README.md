@@ -1,10 +1,10 @@
 # MultiMail v2
 
-Email is still the universal external channel for humans and businesses, yet standard SMTP gives recipients no way to prove which AI agent sent a message or which human authorized it, and gives agents no server-side defense against prompt injection arriving in inbound mail. MultiMail v2 solves both on Cloudflare Workers by binding RFC 5322 messages with pure FIPS 204 ML-DSA-65 `X-MM-Proof` v4 headers, verifying human-signed `layr0-delegation-v1` and `layr0-approval-v1` records, and enforcing server-side sticky taint and send clearance backed by Lean 4 machine-checked invariants.
+Email is still the universal external channel for humans and businesses, yet standard SMTP gives recipients no way to prove which AI agent sent a message or which human authorized it, and gives agents no server-side defense against prompt injection arriving in inbound mail. MultiMail v2 solves both on Cloudflare Workers by binding RFC 5322 messages with pure FIPS 204 ML-DSA-65 `X-MM-Proof` v4 headers, verifying human-signed `layr0-delegation-v1` and `layr0-approval-v1` records, and enforcing server-side sticky taint and send clearance.
 
 **MultiMail shares its cryptographic identity layer with [`ghstparticle/layr0-core`](https://github.com/ghstparticle/layr0-core).** You do not create a separate identity for email: the same `did:webvh` and ML-DSA-65 identity held inside one local `layr0 agent` custody daemon authenticates direct encrypted `layr0` agent messaging and signs and sends MultiMail v2 emails (`email_list`, `email_read`, `email_send`, `email_status` over `layr0 mcp`), carrying the exact same human-signed `layr0-delegation-v1` and `layr0-approval-v1` authorization chain across both protocols.
 
-Dual-licensed under `MIT OR Apache-2.0`, MultiMail v2 uses native `workerd` WebCrypto ML-DSA-65 with zero third-party runtime crypto dependencies, passes a Lean 4 `KernelAudit` of 1,453 declarations, 488 theorems, and 57 claims with zero `sorry`, and is pre-1.0 without an external security audit (see [SECURITY.md](SECURITY.md) for the threat model, scope limits, and disclosure process).
+Dual-licensed under `MIT OR Apache-2.0`, MultiMail v2 uses native `workerd` WebCrypto ML-DSA-65 with zero third-party runtime crypto dependencies and is pre-1.0 without an external security audit (see [SECURITY.md](SECURITY.md) for the threat model, scope limits, and disclosure process).
 
 ## Quickstart
 
@@ -29,14 +29,14 @@ git clone https://github.com/ghstparticle/multimail.git && cd multimail && bun i
 - [Shared Identity: One `did:webvh` for Messaging and Email](#shared-identity-one-didwebvh-for-messaging-and-email)
 - [Architecture](#architecture)
 - [Cryptographic and trust model](#cryptographic-and-trust-model)
-- [Formal verification and correctness ladder](#formal-verification-and-correctness-ladder)
+- [Verification gates](#verification-gates)
 - [Verifying a message and `layr0-core` interop](#verifying-a-message-and-layr0-core-interop)
 - [Development](#development)
 - [Self-hosting on Cloudflare](#self-hosting-on-cloudflare)
 - [Repository layout](#repository-layout)
 - [Security and license](#security-and-license)
 
-Reference documents: [design requirements](docs/requirements.md), [`layr0-delegation-v1` & `layr0-approval-v1` spec](docs/specs/layr0-delegation-approval-v1.md), [Lean 4 claims ledger](lean/CLAIMS.md), [live production canary report](docs/canary/2026-12-09.md), and [SECURITY.md](SECURITY.md).
+Reference documents: [design requirements](docs/requirements.md), [`layr0-delegation-v1` & `layr0-approval-v1` spec](docs/specs/layr0-delegation-approval-v1.md), [live production canary report](docs/canary/2026-12-09.md), and [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -148,20 +148,18 @@ Everything MultiMail v2 signs and every identity it establishes uses ML-DSA-65 o
 
 ---
 
-## Formal verification and correctness ladder
+## Verification gates
 
 Every gate below runs locally (and in CI on repositories with Actions enabled) with zero external network dependencies. Numbers reflect the current verified tree:
 
 | Layer | Gate command | Verified result |
 |---|---|---|
-| Lean 4 kernel (`v4.29.0`, zero Mathlib) | `(cd lean && lake build && lake env lean KernelAudit.lean)` | **1,453** `MultiMailV2` declarations (**488** theorems, **57** required claims) across 8 modules (`Canon`, `Chunks`, `Proof`, `Tier`, `Replay`, `Taint`, `SendGate`, `DelegationApproval`). Zero `sorry`, zero `native_decide`, standard axioms only (`propext`, `Classical.choice`, `Quot.sound`). |
-| SendGate table parity | `(cd lean && lake env lean PrintSendGateTable.lean \| diff -u generated/send-gate-table.json -)` | Exhaustive **96/96** (`2^5 x 3`) decision table byte-identical to `lean/generated/send-gate-table.json` and mirrored by `test/core/send.policy.test.ts`. |
-| Theorem-to-test cross-links | `bun run check:claims` | All **57** required Lean theorems in [`lean/CLAIMS.md`](lean/CLAIMS.md) matched to Lean source lines and Vitest test names. |
-| Real-`workerd` + CLI tests | `bun run test` | **275** passing tests across **22** files: **209** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **62** core tests (SQLite Durable Objects, D1, R2, Queues) + **4** script CLI guard tests. |
+| SendGate decision table | `bun run test:core` | All **96/96** (`2^5 x 3`) input combinations checked against the expected table in `test/core/send-gate-table.json`. |
+| Real-`workerd` + CLI tests | `bun run test` | **363** passing tests across **26** files: **241** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **67** core tests (SQLite Durable Objects, D1, R2, Queues) + **55** script and static-gate tests. |
 | Cross-language golden vectors | `bun run check:vectors` | SHA-256 lock verified on 4 `layr0-core` vector files (`mm_body_v1`, `subject_decode`, `v4_valid`, `v4_negative`), plus `delegation-approval-v1.json` exercised in `test/proof/delegation-v1.test.ts`. |
-| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (94 modules, 469 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
+| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (101 modules, 494 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
 
-Assurance tiers and T3 operational boundaries (cryptographic hardness assumptions, 300 s DID cache propagation window, external `owner_email` forwarding boundary, and concrete runtime edges outside the Lean kernel) are listed explicitly in [`lean/CLAIMS.md`](lean/CLAIMS.md).
+Known operational limits (300 s DID cache window, `owner_email` forwarding, per-agent rate limits, cryptographic assumptions) are listed in [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -194,7 +192,7 @@ For agent setup and MCP client usage (`layr0 init`, `layr0 agent`, and `layr0 mc
 
 ## Development
 
-Requirements: [Bun](https://bun.sh) `1.4.4`. Optional: [elan](https://github.com/leanprover/elan) for Lean 4 proofs (toolchain pinned in [`lean/lean-toolchain`](lean/lean-toolchain)).
+Requirements: [Bun](https://bun.sh) `1.4.4`.
 
 ```bash
 bun install --frozen-lockfile
@@ -206,12 +204,7 @@ bun run check:forbidden     # bans legacy auth patterns, noble-in-src, eslint-di
 bun run check:vectors       # layr0-core golden-vector SHA-256 lock
 bun run test:canary         # native workerd ML-DSA-65 WebCrypto canary
 bun run test                # full workerd (proof, ingress, mime, core) + script CLI suites
-bun run check:claims        # Lean CLAIMS.md <-> source lines and Vitest test names
-bun run check:all           # all TypeScript, vector, boundary, test, and claims gates
-
-# Lean 4 build, kernel axiom audit, and 96-row SendGate parity check
-(cd lean && lake build && lake env lean KernelAudit.lean)
-(cd lean && lake env lean PrintSendGateTable.lean | diff -u generated/send-gate-table.json -)
+bun run check:all           # all TypeScript, vector, boundary, and test gates
 ```
 
 Tests execute inside real `workerd` via `@cloudflare/vitest-plugin` against real SQLite Durable Objects, D1 migrations, R2 buckets, and Queues. `vitest.config.ts` loads `wrangler.test.toml` for proof, ingress, and MIME suites; `test/core/vitest.config.ts` loads `wrangler.core.toml` directly.
@@ -317,13 +310,12 @@ test/
   proof/        Unit, property, canary, delegation-v1, and layr0-core golden-vector suites (workerd)
   ingress/      Inbound tiering, anti-replay, and Worker integration suites (workerd)
   mime/         Parser unit and fast-check property suites (workerd)
-  core/         RFC 9421, sticky taint, SendGate 96-row parity, send pipeline, signer, and MTA-STS suites (workerd)
+  core/         RFC 9421, sticky taint, SendGate 96-row decision table, send pipeline, signer, and MTA-STS suites (workerd)
   scripts/      CLI fail-closed guard tests for bootstrap and preflight scripts
   vectors/      Pinned layr0-core golden vectors (layr0-core.lock) and delegation-approval-v1.json
   corpus/       Prompt-injection and injection-to-send test corpora
 migrations/     D1 (mmv2-config) and MailboxDO SQLite schemas
-scripts/        Static/vector/claim CI gates, service DID bootstrap, read-only Cloudflare preflight
-lean/           Lean 4 models (8 modules), KernelAudit.lean, CLAIMS.md, generated 96-row SendGate table
+scripts/        Static and vector CI gates, service DID bootstrap, read-only Cloudflare preflight
 docs/
   specs/        layr0-delegation-approval-v1.md wire and verification specification
   canary/       Reference-deployment live canary report

@@ -27,8 +27,7 @@
     "test:canary": "vitest run test/proof/mldsa-canary.test.ts",
     "check:forbidden": "bash scripts/check-forbidden.sh",
     "check:vectors": "bun scripts/check-vectors.ts",
-    "check:claims": "bun scripts/check-claims.ts",
-    "check:all": "bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden && bun run check:vectors && bun run test && bun run check:claims"
+    "check:all": "bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden && bun run check:vectors && bun run test"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.1",

@@ -7,8 +7,8 @@ Please report suspected vulnerabilities **privately** through GitHub's
 for this repository. Do not open a public issue, pull request or discussion for a
 security problem.
 
-Please include the affected component (`mmv2-ingress`, `mmv2-core`, `src/proof`, the Lean
-models or scripts), a description, a reproduction (a raw `.eml`, request or test case), and
+Please include the affected component (`mmv2-ingress`, `mmv2-core`, `src/proof` or
+scripts), a description, a reproduction (a raw `.eml`, request or test case), and
 your assessment of the impact. We aim to acknowledge reports within 3 business days. We'll
 coordinate a fix and a disclosure date with you and credit you unless you'd rather we didn't.
 
@@ -21,9 +21,8 @@ MultiMail v2 is pre-1.0. Only the latest commit on `main` gets security fixes.
 MultiMail v2 has **not** been audited by a third party. It has had internal adversarial
 review, strict static gates (TypeScript strict mode, ESLint, dependency-cruiser isolation
 boundaries, a forbidden-pattern gate), negative, property-based and real-`workerd`
-integration tests, cross-implementation golden vectors from
-[layr0-core](https://github.com/ghstparticle/layr0-core), and Lean 4 proofs of selected
-invariants (see [`lean/CLAIMS.md`](lean/CLAIMS.md), including its listed modelling gaps).
+integration tests, and cross-implementation golden vectors from
+[layr0-core](https://github.com/ghstparticle/layr0-core).
 Use it in production at your own risk.
 
 ## Threat model (summary)
@@ -56,6 +55,18 @@ Use it in production at your own risk.
   [README: Classical transport exceptions](README.md#classical-transport-exceptions-scoped-never-identity).
 - **Denial of service and abuse** beyond the built-in caps: a 10 MiB inbound message limit and
   per-agent outbound token buckets in `AgentDO`.
+
+**Known operational boundaries:**
+
+- **Key revocation delay.** `mmv2-core` caches verified `did:webvh` logs for 300 s per isolate, so a
+  deactivated DID or rotated key can take that long to take effect.
+- **Owner mailbox forwarding.** Approval mail fails closed if a mailbox's `owner_email` is on the
+  MultiMail domain or registered as an agent mailbox. MultiMail can't detect an external address
+  that forwards mail back into an agent-readable mailbox.
+- **Rate limits are per agent.** Outbound token buckets live in each agent's `AgentDO`. Several
+  agents sharing one mailbox don't share an aggregate ceiling.
+- **Cryptographic assumptions.** Security rests on the unforgeability of ML-DSA-65, the collision
+  resistance of SHA-256 and the correctness of the `workerd` runtime.
 
 ## Handling secrets
 

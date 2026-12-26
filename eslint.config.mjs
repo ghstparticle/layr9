@@ -3,7 +3,7 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "node_modules/**", "lean/**", ".wrangler/**"],
+    ignores: ["dist/**", "node_modules/**", ".wrangler/**"],
   },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
