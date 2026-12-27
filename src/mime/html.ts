@@ -223,10 +223,12 @@ function extractSafeAnchorHref(attrSlice: string): ParsedTagAttrs {
   let href: string | undefined;
 
   while (i < attrSlice.length) {
-    // Skip whitespace and `/`
+    // Skip whitespace, `/`, and stray `>` (the tag scanner steps over a quoted `>`, so
+    // one can reach this slice). Skipping `>` here is what guarantees progress: the next
+    // character then either extends the attribute name or is an `=` consumed below.
     while (i < attrSlice.length) {
       const c = attrSlice.charCodeAt(i);
-      if (c <= 0x20 || c === 0x2f /* / */) {
+      if (c <= 0x20 || c === 0x2f /* / */ || c === 0x3e /* > */) {
         i += 1;
       } else {
         break;
@@ -308,6 +310,53 @@ function findTagEnd(html: string, startAfterLt: number): number {
   return -1;
 }
 
+interface TagStack {
+  readonly depth: () => number;
+  readonly push: (tagName: string) => void;
+  readonly pop: () => string | undefined;
+  /** Pop down to and including the nearest open `tagName`; returns popped tags, top first. */
+  readonly popThrough: (tagName: string) => readonly string[];
+}
+
+/**
+ * Stack of open tags with a per-tag open count, so a closing tag that matches nothing
+ * costs O(1) instead of a full stack scan. Each pushed tag is popped at most once, which
+ * keeps total work linear in the number of tags.
+ */
+function createTagStack(): TagStack {
+  const stack: string[] = [];
+  const openCounts = new Map<string, number>();
+  const pop = (): string | undefined => {
+    const top = stack.pop();
+    if (top !== undefined) {
+      openCounts.set(top, (openCounts.get(top) ?? 0) - 1);
+    }
+    return top;
+  };
+  return {
+    depth: () => stack.length,
+    push: (tagName) => {
+      stack.push(tagName);
+      openCounts.set(tagName, (openCounts.get(tagName) ?? 0) + 1);
+    },
+    pop,
+    popThrough: (tagName) => {
+      const popped: string[] = [];
+      while ((openCounts.get(tagName) ?? 0) > 0) {
+        const top = pop();
+        if (top === undefined) {
+          break;
+        }
+        popped.push(top);
+        if (top === tagName) {
+          break;
+        }
+      }
+      return popped;
+    },
+  };
+}
+
 /**
  * Sanitize untrusted HTML strictly against the MultiMail v2 allowlist.
  */
@@ -335,14 +384,14 @@ export function sanitizeHtml(
     return ok(undefined);
   };
 
-  const openStack: string[] = [];
-  const suppressedStack: string[] = [];
+  const openStack = createTagStack();
+  const suppressedStack = createTagStack();
 
   let i = 0;
   while (i < input.length) {
     const lt = input.indexOf("<", i);
     if (lt < 0) {
-      if (suppressedStack.length === 0) {
+      if (suppressedStack.depth() === 0) {
         const res = append(escapeHtmlText(input.slice(i)));
         if (!res.ok) return res;
       }
@@ -350,7 +399,7 @@ export function sanitizeHtml(
     }
 
     // Emit text preceding `<`
-    if (lt > i && suppressedStack.length === 0) {
+    if (lt > i && suppressedStack.depth() === 0) {
       const res = append(escapeHtmlText(input.slice(i, lt)));
       if (!res.ok) return res;
     }
@@ -380,7 +429,7 @@ export function sanitizeHtml(
     const gt = findTagEnd(input, lt + 1);
     if (gt < 0) {
       // Unclosed `<` — treat remainder as escaped text if not inside suppressed subtree.
-      if (suppressedStack.length === 0) {
+      if (suppressedStack.depth() === 0) {
         const res = append(escapeHtmlText(input.slice(lt)));
         if (!res.ok) return res;
       }
@@ -418,12 +467,9 @@ export function sanitizeHtml(
     }
 
     // Handle suppressed subtree tags (e.g. `<script>`, `<style>`, `<form>`, `<svg>`).
-    if (suppressedStack.length > 0) {
+    if (suppressedStack.depth() > 0) {
       if (isClosing) {
-        const idx = suppressedStack.lastIndexOf(tagName);
-        if (idx >= 0) {
-          suppressedStack.length = idx;
-        }
+        suppressedStack.popThrough(tagName);
       } else if (STRIP_SUBTREE_TAGS.has(tagName) && !body.endsWith("/")) {
         // Void suppressed tags like `<input>` don't push onto stack.
         if (tagName !== "input") {
@@ -449,15 +495,9 @@ export function sanitizeHtml(
       if (VOID_ALLOWED_TAGS.has(tagName)) {
         continue;
       }
-      const stackIdx = openStack.lastIndexOf(tagName);
-      if (stackIdx >= 0) {
-        while (openStack.length > stackIdx) {
-          const popped = openStack.pop();
-          if (popped !== undefined) {
-            const res = append(`</${popped}>`);
-            if (!res.ok) return res;
-          }
-        }
+      for (const popped of openStack.popThrough(tagName)) {
+        const res = append(`</${popped}>`);
+        if (!res.ok) return res;
       }
       continue;
     }
@@ -492,12 +532,9 @@ export function sanitizeHtml(
   }
 
   // Close any unclosed allowed tags in LIFO order.
-  while (openStack.length > 0) {
-    const popped = openStack.pop();
-    if (popped !== undefined) {
-      const res = append(`</${popped}>`);
-      if (!res.ok) return res;
-    }
+  for (let popped = openStack.pop(); popped !== undefined; popped = openStack.pop()) {
+    const res = append(`</${popped}>`);
+    if (!res.ok) return res;
   }
 
   return ok(out);

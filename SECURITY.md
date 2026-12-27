@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities **privately** through GitHub's
-[private vulnerability reporting](https://github.com/ghstparticle/multimail/security/advisories/new)
+[private vulnerability reporting](https://github.com/ghstparticle/layr9/security/advisories/new)
 for this repository. Do not open a public issue, pull request or discussion for a
 security problem.
 

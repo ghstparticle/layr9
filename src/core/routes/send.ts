@@ -1629,7 +1629,7 @@ export async function handleSendMessage(
   const allRecipients = [...prepared.message.to, ...prepared.message.cc];
   const allRecipientsAllowlisted = areAllRecipientsAllowlisted(allRecipients, allowlistRes.value);
 
-  // Stage 5: PolicyEvaluated (pure `authorize(ctx)` matching Lean `SendGate.lean` 96/96!)
+  // Stage 5: PolicyEvaluated (pure `authorize(ctx)`, tested against all 96 rows of `test/core/send-gate-table.json`)
   const evaluated = evaluateSendPolicy(prepared, {
     sessionTainted: reserveRes.tainted,
     allRecipientsAllowlisted,

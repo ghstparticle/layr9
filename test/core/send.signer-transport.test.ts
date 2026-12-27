@@ -752,9 +752,11 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     // Hold the first send in-flight (`submitted`) using a deferred transport promise!
     let releaseFirstSend: (() => void) | undefined;
     let transportCalls = 0;
+    const submitEntered = Promise.withResolvers<undefined>();
     const blockingTransport: OutboundTransport = {
       submit(signed) {
         transportCalls += 1;
+        submitEntered.resolve(undefined);
         return new Promise((resolve) => {
           releaseFirstSend = () => {
             resolve(ok({ providerMessageId: "cf-inflight-1", acceptedAt: signed.iat }));
@@ -804,8 +806,9 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     });
 
     const p1 = app.fetch(req1.request, env);
-    // Allow req1 to reach AgentDO.checkAndReserve + transport.submit
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait until req1 is inside transport.submit. Racing p1 surfaces an early response instead of hanging.
+    await Promise.race([submitEntered.promise, p1]);
+    expect(transportCalls).toBe(1);
 
     // Concurrent second request with same digest MUST fail 409 SEND_IN_FLIGHT without burning rate tokens!
     const resp2 = await app.fetch(req2.request, env);
@@ -968,11 +971,13 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     expect(queued).toHaveLength(2);
 
     let casSends = 0;
+    const casSendEntered = Promise.withResolvers<undefined>();
     let releaseCas: (() => void) | undefined;
     const slowQueueTransport = new CloudflareEmailTransport({
       sendEmail: {
         send() {
           casSends += 1;
+          casSendEntered.resolve(undefined);
           return new Promise((resolve) => {
             releaseCas = () => {
               resolve({ messageId: "<cf-cas-ok@agents.multimail.dev>" });
@@ -994,7 +999,8 @@ describe("Service Signer Budget, Fail-Closed Seed, Cloudflare Structured Send, P
     const batchA = makeMockBatch([queued[1]], 1);
     const batchB = makeMockBatch([queued[1]], 1);
     const runA = appSlowQueue.queue(batchA.batch, env);
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.race([casSendEntered.promise, runA]);
+    expect(casSends).toBe(1);
     // Second concurrent consumer MUST lose claimQueuedRetry CAS and ack without sending!
     await appSlowQueue.queue(batchB.batch, env);
     expect(batchB.messages[0]?.acked).toBe(true);

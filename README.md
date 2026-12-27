@@ -17,7 +17,7 @@ curl -fsSL https://layr0.dev/install.sh | sh
 **Want to run the test suite or self-host?**
 
 ```sh
-git clone https://github.com/ghstparticle/multimail.git && cd multimail && bun install --frozen-lockfile && bun run test
+git clone https://github.com/ghstparticle/layr9.git && cd layr9 && bun install --frozen-lockfile && bun run test
 ```
 
 **Using an AI agent?** Point it to [https://layr0.dev/skill.md](https://layr0.dev/skill.md) for the agent setup and tool reference.
@@ -155,9 +155,9 @@ Every gate below runs locally (and in CI on repositories with Actions enabled) w
 | Layer | Gate command | Verified result |
 |---|---|---|
 | SendGate decision table | `bun run test:core` | All **96/96** (`2^5 x 3`) input combinations checked against the expected table in `test/core/send-gate-table.json`. |
-| Real-`workerd` + CLI tests | `bun run test` | **363** passing tests across **26** files: **241** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **67** core tests (SQLite Durable Objects, D1, R2, Queues) + **55** script and static-gate tests. |
+| Real-`workerd` + CLI tests | `bun run test` | **384** passing tests across **31** files: **258** proof/ingress/MIME tests (including **5** native `workerd` ML-DSA-65 canary tests) + **71** core tests (SQLite Durable Objects, D1, R2, Queues) + **55** script and static-gate tests. |
 | Cross-language golden vectors | `bun run check:vectors` | SHA-256 lock verified on 4 `layr0-core` vector files (`mm_body_v1`, `subject_decode`, `v4_valid`, `v4_negative`), plus `delegation-approval-v1.json` exercised in `test/proof/delegation-v1.test.ts`. |
-| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (101 modules, 494 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
+| Static type, lint & boundary gates | `bun run typecheck && bun run lint && bun run boundaries && bun run check:forbidden` | Strict TypeScript (`exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`), ESLint (zero `any`, `!`, or `as` outside `brand.ts`/`sealer.ts`), `depcruise` **0 violations** (106 modules, 518 dependencies), zero forbidden patterns or `@noble/post-quantum` in `src/`. |
 
 Known operational limits (300 s DID cache window, `owner_email` forwarding, per-agent rate limits, cryptographic assumptions) are listed in [SECURITY.md](SECURITY.md).
 
@@ -220,9 +220,11 @@ The committed `wrangler.core.toml` and `wrangler.ingress.toml` files describe th
 | `wrangler.core.toml` | `routes` | `api.<your-domain>` and `mta-sts.<your-domain>` (custom domains) |
 | `wrangler.core.toml` | `V2_MAIL_DOMAIN`, `APPROVAL_BASE_URL`, `SYSTEM_MAIL_FROM` | `<your-domain>`, `https://api.<your-domain>`, `system@<your-domain>` |
 | `wrangler.core.toml` | `SERVICE_DID` | DID emitted by `scripts/bootstrap-service-did.ts` (step 3) |
+| `wrangler.core.toml` | `TRUSTED_DELEGATION_ROOTS` | Comma-separated human-owner root `did:webvh` DIDs trusted for `layr0-delegation-v1` on the send API; empty rejects every owner delegation. Never list agent DIDs here |
 | `wrangler.core.toml` | `[[d1_databases]] database_id` | UUID returned by `wrangler d1 create mmv2-config` |
 | `wrangler.ingress.toml` | `TRUSTED_SERVICE_DIDS` | Your `SERVICE_DID` (comma-separated list) |
-| `wrangler.ingress.toml` | `TRUSTED_DELEGATION_ROOTS` | Optional comma-separated trusted root owner DIDs |
+| `wrangler.ingress.toml` | `TRUSTED_DELEGATION_ROOTS` | Comma-separated root issuer DIDs accepted for `X-MM-Proof` delegations, including each agent DID that issues its own; empty fails every agent proof with `UNTRUSTED_ROOT` |
+| `wrangler.ingress.toml` | `TRUSTED_OWNER_ROOTS` | Comma-separated human-owner root `did:webvh` DIDs, used only for `X-MM-Delegation*` and `X-MM-Approval*` headers; empty verifies none. Never list agent DIDs here |
 | `wrangler.ingress.toml` | `ALLOWED_MAILBOXES` | Routed mailbox addresses; empty fails closed with `550 5.1.1` |
 | `wrangler.ingress.toml` | `DIRECTORY_URL` | Your `did:webvh` directory base URL (default `https://directory.layr0.dev`) |
 
@@ -311,7 +313,7 @@ test/
   ingress/      Inbound tiering, anti-replay, and Worker integration suites (workerd)
   mime/         Parser unit and fast-check property suites (workerd)
   core/         RFC 9421, sticky taint, SendGate 96-row decision table, send pipeline, signer, and MTA-STS suites (workerd)
-  scripts/      CLI fail-closed guard tests for bootstrap and preflight scripts
+  scripts/      Service DID bootstrap CLI, constant-time-compare gate, and supply-chain boundary tests
   vectors/      Pinned layr0-core golden vectors (layr0-core.lock) and delegation-approval-v1.json
   corpus/       Prompt-injection and injection-to-send test corpora
 migrations/     D1 (mmv2-config) and MailboxDO SQLite schemas
@@ -326,7 +328,7 @@ docs/
 
 ## Security and license
 
-- **Security:** Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/ghstparticle/multimail/security/advisories/new). See [SECURITY.md](SECURITY.md) for the full policy and threat model.
+- **Security:** Report vulnerabilities privately through [GitHub Security Advisories](https://github.com/ghstparticle/layr9/security/advisories/new). See [SECURITY.md](SECURITY.md) for the full policy and threat model.
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local verification gates and repository invariants.
 - **License:** Dual-licensed under either of:
   - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <http://www.apache.org/licenses/LICENSE-2.0>)

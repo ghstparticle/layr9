@@ -2,7 +2,7 @@
  * Stage 4 of the inbound typestate pipeline (`AuthRead`) & strict RFC 8601
  * `Authentication-Results` parser (R-I4).
  *
- * Security invariants (R-I4, Lean `dkim_tier_requires_first_ar` & `later_ar_irrelevant`):
+ * Security invariants (R-I4, tested by `later_ar_irrelevant` in `test/ingress/tier-and-auth.test.ts`):
  * - Reads ONLY index 0 (the first `Authentication-Results` header in wire order,
  *   prepended by Cloudflare Email Routing). NEVER scans later fields!
  * - Accepts that first header ONLY when `authserv-id === "mx.cloudflare.net"`;

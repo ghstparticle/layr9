@@ -606,7 +606,7 @@ export function parseConcreteActionKindV1(
 
 /**
  * Return true iff `child` capability is equal to or strictly narrower than `parent` capability.
- * Forms a reflexive, transitive preorder matching `MultiMailV2.capAttenuates` in Lean 4.
+ * Forms a reflexive, transitive preorder (`scope_attenuates_trans` in `test/proof/delegation-v1.test.ts`).
  * For `email` domain, mailbox resources are compared ASCII-case-insensitively.
  */
 export function isCapabilityAttenuatedV1(childRaw: string, parentRaw: string): boolean {
