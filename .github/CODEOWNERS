@@ -1,0 +1,25 @@
+# Code owners for security-sensitive paths.
+# A malicious PR that modifies these paths could weaken merge gates, inject
+# unpinned dependencies or lifecycle hooks, alter Cloudflare Worker isolate or
+# routing boundaries, or exfiltrate secrets at workflow runtime. Require an
+# explicit maintainer review on every change to these paths.
+# See: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+#
+# Coverage rationale:
+# - Workflow YAML, actions, and repository scripts are part of the CI execution trust boundary.
+# - CODEOWNERS itself is protected so a PR cannot strip ownership gates first.
+# - Package manifests, Bun config, and lockfiles control build/install-time code execution.
+# - Wrangler configs control Cloudflare Worker account, routing, and isolate bindings.
+
+.github/workflows/  @ghstparticle/maintainers
+.github/actions/    @ghstparticle/maintainers
+.github/scripts/    @ghstparticle/maintainers
+scripts/            @ghstparticle/maintainers
+.github/CODEOWNERS  @ghstparticle/maintainers
+package.json        @ghstparticle/maintainers
+package-lock.json   @ghstparticle/maintainers
+bun.lock            @ghstparticle/maintainers
+bunfig.toml         @ghstparticle/maintainers
+wrangler*.toml      @ghstparticle/maintainers
+wrangler*.json      @ghstparticle/maintainers
+wrangler*.jsonc     @ghstparticle/maintainers

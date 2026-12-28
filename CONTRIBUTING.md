@@ -5,6 +5,42 @@ Contributions are welcome. Keep changes focused, preserve the isolate and crypto
 ## Prerequisites
 
 - [Bun](https://bun.sh) `1.4.4` (`bun install --frozen-lockfile`)
+- Python 3.11+ with `PyYAML` (for running the supply-chain scanner and its unit tests locally)
+
+## Pull Requests
+
+- **PR title (Conventional Commits):** Pull request titles are enforced by [`.github/workflows/pr-title.yml`](.github/workflows/pr-title.yml) using Conventional Commits (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `perf`, `build`, `style`, `revert`) with a non-empty subject after the colon (scope is optional, e.g., `fix(security): ...` or `chore: ...`).
+- **PR template:** Community PRs must keep and complete [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md) — covering Intent, Approach, Scope, Risk, Verification, AI / Automation Disclosure, and the Contribution License Notice. Maintainer-owned PRs (opened by, or explicitly on behalf of, a maintainer with write/admin access) may use a shorter body. Do not treat GitHub's `CONTRIBUTOR` association as exempt; when unsure, keep the full template.
+- **Conversation and review resolution:** Every review thread must be resolved and zero active write-access `CHANGES_REQUESTED` reviews may remain before merge, enforced by [`.github/workflows/conversation-resolution-check.yml`](.github/workflows/conversation-resolution-check.yml) alongside GitHub's native "Require conversation resolution before merging" Ruleset rule. Because GitHub Actions does not trigger on thread-resolution clicks, re-run the failed check in GitHub Actions or toggle a label on the PR if all threads were resolved without pushing a new commit.
+
+## AI / Automation Disclosure
+
+The PR template requires selecting one disclosure option:
+
+- **No AI or automation was used:** the work was authored manually.
+- **Human-reviewed:** AI or automation was used, and a human reviewed the work for intent, fit, and obvious issues before submission. This does not imply a maintainer-level code review or line-by-line diff audit.
+- **AI-reviewed only:** an AI agent reviewed the work, but no human reviewed it before submission.
+- **Fully automated:** generated and submitted without human review for this specific change.
+
+## CODEOWNERS and Supply-Chain Boundaries
+
+[`.github/CODEOWNERS`](.github/CODEOWNERS) requires explicit `@ghstparticle/maintainers` review for changes to security-sensitive trust boundaries:
+
+- `.github/workflows/`, `.github/actions/`, `.github/scripts/`, `scripts/` (CI execution surface)
+- `.github/CODEOWNERS` (ownership gate integrity)
+- `package.json`, `package-lock.json`, `bun.lock`, `bunfig.toml` (dependency, Bun preload/registry, and install-time execution surface)
+- `wrangler*.toml`, `wrangler*.json`, `wrangler*.jsonc` (Cloudflare Worker account, routing, and isolate bindings)
+
+In addition, [`.github/workflows/verify-supply-chain.yml`](.github/workflows/verify-supply-chain.yml) acts as a **defense-in-depth tripwire** backed by GitHub Rulesets and `.github/CODEOWNERS` (not a standalone boundary against edits to workflow files themselves). It checks out the **base branch** (never the PR head) and runs `python3 -P .github/scripts/verify-supply-chain/scan.py` against the PR merge-base diff to catch:
+
+- Newly added or modified git symlinks (mode `120000`) anywhere in the diff, and tampering with or neutering the supply-chain gate itself
+- Malformed or non-mapping workflow / composite action YAML (fail-closed)
+- Unpinned third-party GitHub Actions, `action.yml`/`action.yaml` anywhere in the repo, reusable workflows, job `container:` / `services:` images, or Docker action images (anything other than a 40-character commit SHA, local `./` action, or `@sha256:...` digest)
+- Unsafe `pull_request_target` or `workflow_run` jobs referencing PR/workflow head refs anywhere in the job (`env:`, `with:`, `run:`) or checking out anything other than an allowlisted base literal
+- Overly broad workflow permissions (`permissions: write-all` or `id-token: write`)
+- `curl`/`wget` piped to a shell/interpreter (including `sudo` flags, multi-line pipes, `tee >(bash)`, and download-then-execute) or base64-decoded execution in workflows, composite actions, or repository scripts
+- `package.json` lifecycle hooks (`preinstall`, `install`, `postinstall`, `prepare`, etc.), Bun `trustedDependencies`, unpinned git/URL/`git@`/`ssh://`/`gist:`/`file:` deps (including `workspaces.catalog`), and `bunfig.toml` `preload` or registry overrides
+- Allowlist-enforced `wrangler*.{toml,json,jsonc}` diffs: hard-blocks committed `account_id`, missing/non-false `workers_dev` or `preview_urls`, `[build]` commands, deleted Wrangler configs, security-critical `[vars]` (`TRUSTED_OWNER_ROOTS`, `TRUSTED_DELEGATION_ROOTS`, `TRUSTED_SERVICE_DIDS`, `ALLOWED_MAILBOXES`, `DIRECTORY_URL`), `mmv2-ingress` boundary/identity changes, and high-risk settings (`tail_consumers`, `streaming_tail_consumers`, `logpush`, `unsafe`, `compatibility_flags`); surfaces other non-allowlisted Wrangler changes as advisory findings (`--strict` promotes them to block) requiring CODEOWNERS review
 
 ## Required verification gates
 
@@ -21,6 +57,15 @@ bun run test                # full workerd + script CLI test suite
 ```
 
 `bun run check:all` runs `typecheck`, `lint`, `boundaries`, `check:forbidden`, `check:vectors`, and `test` in sequence.
+
+When modifying workflows, actions, scripts, package/Bun manifests, or Wrangler configs, also run the supply-chain, workflow-lint, and secret-scanning checks locally:
+
+```bash
+python3 -P .github/scripts/verify-supply-chain/scan_test.py -v
+python3 -P .github/scripts/verify-supply-chain/scan.py --base-ref origin/main
+actionlint
+gitleaks git --no-banner
+```
 
 ## Invariants to preserve
 
