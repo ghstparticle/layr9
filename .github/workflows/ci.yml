@@ -27,6 +27,7 @@ jobs:
           bun-version: "1.4.4"
 
       - name: Install dependencies (frozen lockfile)
+        id: install
         run: bun install --frozen-lockfile
 
       - name: Typecheck (strict)
@@ -46,3 +47,8 @@ jobs:
 
       - name: Full unit, negative, and property test suite (real workerd)
         run: bun run test
+
+      # Reported even when an earlier gate fails, as when it was its own job.
+      - name: Enforce Worker isolate & module import boundaries
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: bun run boundaries
