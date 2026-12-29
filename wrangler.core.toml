@@ -3,6 +3,7 @@ main = "src/core/worker.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["webcrypto_modern_algorithms", "global_fetch_strictly_public"]
 workers_dev = false
+preview_urls = false
 
 # Custom domain routes (TLS 1.3 + X25519MLKEM768 zone policy; never *.workers.dev)
 routes = [

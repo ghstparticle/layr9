@@ -17,7 +17,7 @@ import argparse
 import importlib.util
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 
 
@@ -77,6 +77,8 @@ def run_git(args: list[str]) -> subprocess.CompletedProcess[str]:
         cwd=REPO_ROOT,
         check=False,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -228,10 +230,20 @@ def build_change(
         )
         raise SystemExit(1)
 
+    declared_npm_aliases: frozenset[tuple[str, str]] = frozenset()
+    declared_package_specs: frozenset[tuple[str, str]] = frozenset()
+    if status != "D" and signals.is_bun_lock(path):
+        pkg_json_path = str(PurePosixPath(path).with_name("package.json"))
+        pkg_json_content = git_show(head_sha, pkg_json_path)
+        declared_npm_aliases = signals.extract_package_json_npm_aliases(pkg_json_content)
+        declared_package_specs = signals.extract_package_json_declared_specs(pkg_json_content)
+
     return signals.FileChange(
         path=path,
         base_content=base_content,
         head_content=head_content,
+        declared_npm_aliases=declared_npm_aliases,
+        declared_package_specs=declared_package_specs,
     )
 
 
@@ -252,6 +264,24 @@ def scan(base_ref: str, head_ref: str, strict: bool) -> list[signals.Finding]:
                         "Symlinks can escape path scoping or replace guarded files."
                     ),
                     remediation="Replace the symlink with a regular file.",
+                )
+            )
+            continue
+
+        if status != "D" and signals.is_foreign_or_binary_lockfile(path):
+            findings.append(
+                signals.Finding(
+                    path=path,
+                    line=1,
+                    severity="block",
+                    signal_id="foreign_or_binary_lockfile",
+                    message=(
+                        f"PR adds or modifies binary or foreign lockfile {path!r}. "
+                        "Only the auditable text bun.lock is permitted."
+                    ),
+                    remediation=(
+                        "Remove the binary or foreign lockfile and use frozen text bun.lock."
+                    ),
                 )
             )
             continue

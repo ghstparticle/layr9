@@ -19,7 +19,9 @@ scripts/            @ghstparticle/maintainers
 package.json        @ghstparticle/maintainers
 package-lock.json   @ghstparticle/maintainers
 bun.lock            @ghstparticle/maintainers
+bun.lockb           @ghstparticle/maintainers
 bunfig.toml         @ghstparticle/maintainers
+.npmrc              @ghstparticle/maintainers
 wrangler*.toml      @ghstparticle/maintainers
 wrangler*.json      @ghstparticle/maintainers
 wrangler*.jsonc     @ghstparticle/maintainers
