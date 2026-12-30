@@ -45,6 +45,7 @@ import re
 import sys
 import tomllib
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -98,6 +99,9 @@ CANONICAL_SCANNER_FILES = frozenset(
 ID_TOKEN_ALLOWLIST: set[str] = set()
 
 _JS_EXTENSIONS = frozenset({".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"})
+_NON_SHELL_SCRIPT_EXTENSIONS = _JS_EXTENSIONS | frozenset(
+    {".py", ".rb", ".pl", ".php", ".go", ".rs", ".json", ".jsonc", ".toml", ".md"}
+)
 
 
 def is_workflow(path: str) -> bool:
@@ -1127,236 +1131,875 @@ def _strip_shell_comment(text: str) -> str:
     return text
 
 
-def _split_shell_commands(line: str) -> list[str]:
-    """Split a logical shell line on unquoted `&&`, `||`, `;`, and single `&`
-    (preserving `|&`, `&>`, `>&\\d`, `<&\\d`) in O(n) time, honoring ANSI-C `$'...'`."""
-    parts: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(line)
-    in_single = False
-    in_ansi_single = False
-    in_double = False
-    in_backtick = False
-    paren_depth = 0
+_SHELL_WORD_STOP_CHARS = frozenset(" \t\r\n;|&()<>'\"`\\$")
+_SHELL_DELIM_CHARS = frozenset(" \t\r\n;|&()<>")
+_SHELL_WS_CHARS = frozenset(" \t\r\n")
+_BRACE_OPEN_FOLLOW_CHARS = frozenset(" \t\r\n(<>")
+_COMPOUND_OPEN_KEYWORDS = frozenset(
+    {"{", "if", "while", "until", "for", "select", "do", "case"}
+)
+_COMPOUND_PREFIX_RE = re.compile(
+    r"^(?:(?:!|coproc)(?=[ \t\r\n])|"
+    r"time(?:[ \t]+(?:-p|--))*(?=[ \t\r\n])|"
+    r"(?:function[ \t]+)?[A-Za-z_][A-Za-z0-9_]*[ \t]*\(\s*\)|"
+    r"function[ \t]+[A-Za-z_][A-Za-z0-9_]*)"
+    r"[ \t\r\n]*"
+)
+_COMPOUND_LINE_HINT_RE = re.compile(
+    r"\b(?:if|for|select|while|until|do|case)\b"
+)
+_CURL_DOWNLOAD_HINT_RE = re.compile(
+    r"(?:^|\s)(?:-[A-Za-z]*[oO]|--output|--remote-name)"
+)
+
+
+def _apply_shell_word_state(
+    word: str,
+    stack: list[str],
+    at_cmd_pos: bool,
+    prefix_state: str,
+    *,
+    next_ch: str,
+) -> tuple[bool, str]:
+    """Update shell compound-block nesting `stack` and `(at_cmd_pos,
+    prefix_state)` for a standalone unquoted word token.
+
+    `prefix_state` is `""`, `"func_name"` (immediately after `function`), or
+    `"time_opt"` (immediately after `time`, accepting `-p` / `--`)."""
+    top = stack[-1] if stack else ""
+    if top in ("[[", "=("):
+        if top == "[[" and word == "]]":
+            stack.pop()
+            return False, ""
+        return False, ""
+    if top == "case_head":
+        if word == "in":
+            stack[-1] = "case_pat"
+            return True, ""
+        return False, ""
+    if top == "case_pat":
+        if at_cmd_pos and word == "esac":
+            stack.pop()
+            return False, ""
+        return False, ""
+    if prefix_state == "func_name":
+        return True, ""
+    if prefix_state == "time_opt":
+        if word == "-p":
+            return True, "time_opt"
+        if word == "--":
+            return True, ""
+        at_cmd_pos = True
+    if not at_cmd_pos:
+        return False, ""
+    if word == "{":
+        if not next_ch or next_ch in _BRACE_OPEN_FOLLOW_CHARS:
+            if top == "for_head":
+                stack[-1] = "{"
+            else:
+                stack.append("{")
+            return True, ""
+        return False, ""
+    if word == "}":
+        if top == "{":
+            stack.pop()
+        return False, ""
+    if word == "[[":
+        stack.append("[[")
+        return False, ""
+    if word == "if":
+        stack.append("if")
+        return True, ""
+    if word in ("then", "elif", "else"):
+        return True, ""
+    if word == "fi":
+        if top == "if":
+            stack.pop()
+        return False, ""
+    if word in ("while", "until"):
+        stack.append("loop_head")
+        return True, ""
+    if word in ("for", "select"):
+        stack.append("for_head")
+        return False, ""
+    if word == "do":
+        if top in ("loop_head", "for_head"):
+            stack[-1] = "loop_body"
+        else:
+            stack.append("loop_body")
+        return True, ""
+    if word == "done":
+        if top in ("loop_body", "loop_head", "for_head"):
+            stack.pop()
+        return False, ""
+    if word == "case":
+        stack.append("case_head")
+        return False, ""
+    if word == "esac":
+        if top in ("case_body", "case_pat", "case_head"):
+            stack.pop()
+        return False, ""
+    if word == "function":
+        return False, "func_name"
+    if word == "time":
+        return True, "time_opt"
+    if word in ("!", "coproc"):
+        return True, ""
+    return False, ""
+
+
+_SHELL_CLAUSE_KEYWORDS = frozenset(
+    {"then", "elif", "else", "do", "fi", "done", "esac", "{", "}"}
+)
+
+
+def _iter_shell_events(
+    text: str,
+    *,
+    start: int = 0,
+    stack: list[str] | None = None,
+    at_cmd_pos: bool = True,
+    stop_when_empty: bool = False,
+    top_level_ops_only: bool = False,
+    max_yield_depth: int | None = None,
+    quote_state: list[str] | None = None,
+) -> Iterator[tuple[str, int, int, str, int, int, bool, str]]:
+    """Single-pass O(n) structural shell lexer honoring `'...'`, `\"...\"`,
+    ANSI-C `$'...'`, backticks, `#` comments, parameter expansion `${...}`,
+    array literals `=(...)`, subshells `(...)`/`$(...)`, `[[ ... ]]`, brace
+    command groups `{ ...; }`, and compound commands (`if`/`fi`, `for`/`select`/
+    `while`/`until`/`do`/`done`, `for ... { ... }`, `case`/`esac`).
+
+    Mutates `stack` in place (and `quote_state[0]` if provided) and yields
+    structural events:
+    `(kind, tok_start, tok_end, tok, prev_depth, cur_depth, flag, cur_top)`
+    where `kind` is one of `"open"`, `"close"`, `"paren_close"`, `"op"`, `"word"`.
+    For `"paren_close"`, `flag` is True iff a `case` pattern just transitioned
+    into `"case_body"`. For `"word"`, `flag` is `was_at_cmd_pos`.
+    """
+    if stack is None:
+        stack = []
+    paren_indices = [idx for idx, fr in enumerate(stack) if fr in ("(", "$(", "=(")]
+    i = start
+    n = len(text)
+    initial_q = quote_state[0] if quote_state else ""
+    in_single = initial_q == "'"
+    in_ansi_single = initial_q == "$'"
+    in_double = initial_q == '"'
+    in_backtick = initial_q == "`"
     escape = False
-    while i < n:
-        ch = line[i]
-        if escape:
-            buf.append(ch)
-            escape = False
-            i += 1
-            continue
-        if in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_ansi_single:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == "'":
-                in_ansi_single = False
-            i += 1
-            continue
-        if in_double:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-        if ch == "\\":
-            buf.append(ch)
-            escape = True
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and line[i + 1] == "'":
-            in_ansi_single = True
-            buf.append("$'")
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "`":
-            in_backtick = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "(":
-            paren_depth += 1
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == ")" and paren_depth > 0:
-            paren_depth -= 1
-            buf.append(ch)
-            i += 1
-            continue
-        if paren_depth == 0:
-            if ch == ";":
-                seg = "".join(buf).strip()
-                if seg:
-                    parts.append(seg)
-                buf = []
+    prev_was_escaped = False
+    prefix_state = ""
+
+    try:
+        while i < n:
+            if stop_when_empty and not stack:
+                return
+            ch = text[i]
+            if escape:
+                escape = False
+                prev_was_escaped = True
                 i += 1
                 continue
-            if ch == "|" and i + 1 < n and line[i + 1] == "|":
-                seg = "".join(buf).strip()
-                if seg:
-                    parts.append(seg)
-                buf = []
+            if in_single:
+                prev_was_escaped = False
+                if ch == "'":
+                    in_single = False
+                i += 1
+                continue
+            if in_ansi_single:
+                prev_was_escaped = False
+                if ch == "\\":
+                    escape = True
+                elif ch == "'":
+                    in_ansi_single = False
+                i += 1
+                continue
+            if in_double:
+                prev_was_escaped = False
+                if ch == "\\":
+                    escape = True
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_double = False
+                    i += 1
+                    continue
+                # Inside `"..."`, `$(...)`, `${...}`, and `` `...` `` start a nested
+                # quoting context so inner quotes (e.g. `"$(echo "it's")"`,
+                # `"${x:-"it's"}"`, ``"`echo "it's"`"``) do not flip outer double-quote state.
+                if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                    prev_depth = len(stack)
+                    stack.append("dq")
+                    stack.append("$(")
+                    paren_indices.append(len(stack) - 1)
+                    in_double = False
+                    at_cmd_pos = True
+                    prefix_state = ""
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or prev_depth <= max_yield_depth
+                    ):
+                        yield ("open", i, i + 2, "$(", prev_depth, len(stack), True, "$(")
+                    i += 2
+                    continue
+                if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                    prev_depth = len(stack)
+                    stack.append("dq")
+                    stack.append("${")
+                    in_double = False
+                    at_cmd_pos = False
+                    prefix_state = ""
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or prev_depth <= max_yield_depth
+                    ):
+                        yield ("open", i, i + 2, "${", prev_depth, len(stack), False, "${")
+                    i += 2
+                    continue
+                if ch == "`":
+                    prev_depth = len(stack)
+                    stack.append("dq")
+                    stack.append("`")
+                    in_double = False
+                    at_cmd_pos = True
+                    prefix_state = ""
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or prev_depth <= max_yield_depth
+                    ):
+                        yield ("open", i, i + 1, "`", prev_depth, len(stack), True, "`")
+                    i += 1
+                    continue
+                i += 1
+                continue
+            if in_backtick:
+                prev_was_escaped = False
+                if ch == "\\":
+                    escape = True
+                elif ch == "`":
+                    in_backtick = False
+                i += 1
+                continue
+            if ch == "\\":
+                escape = True
+                prev_was_escaped = False
+                at_cmd_pos = False
+                prefix_state = ""
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "'":
+                in_ansi_single = True
+                prev_was_escaped = False
+                at_cmd_pos = False
+                prefix_state = ""
                 i += 2
                 continue
+            if ch == "'":
+                in_single = True
+                prev_was_escaped = False
+                at_cmd_pos = False
+                prefix_state = ""
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                prev_was_escaped = False
+                at_cmd_pos = False
+                prefix_state = ""
+                i += 1
+                continue
+            if ch == "`":
+                if stack and stack[-1] == "`":
+                    prev_depth = len(stack)
+                    stack.pop()
+                    if stack and stack[-1] == "dq":
+                        stack.pop()
+                        in_double = True
+                    while paren_indices and paren_indices[-1] >= len(stack):
+                        paren_indices.pop()
+                    at_cmd_pos = False
+                    prefix_state = ""
+                    cur_depth = len(stack)
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or cur_depth <= max_yield_depth
+                    ):
+                        cur_top = stack[-1] if stack else ""
+                        yield ("close", i, i + 1, "`", prev_depth, cur_depth, False, cur_top)
+                    prev_was_escaped = False
+                    i += 1
+                    continue
+                in_backtick = True
+                prev_was_escaped = False
+                at_cmd_pos = False
+                prefix_state = ""
+                i += 1
+                continue
+
+            # Inside `${...}` parameter expansion: track nested `${`/`$(` and close on `}`.
+            if stack and stack[-1] == "${":
+                prev_depth = len(stack)
+                if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                    stack.append("${")
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or prev_depth <= max_yield_depth
+                    ):
+                        yield ("open", i, i + 2, "${", prev_depth, len(stack), False, "${")
+                    prev_was_escaped = False
+                    i += 2
+                    continue
+                if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                    stack.append("$(")
+                    paren_indices.append(len(stack) - 1)
+                    at_cmd_pos = True
+                    prefix_state = ""
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or prev_depth <= max_yield_depth
+                    ):
+                        yield ("open", i, i + 2, "$(", prev_depth, len(stack), True, "$(")
+                    prev_was_escaped = False
+                    i += 2
+                    continue
+                if ch == "}":
+                    stack.pop()
+                    if stack and stack[-1] == "dq":
+                        stack.pop()
+                        in_double = True
+                    while paren_indices and paren_indices[-1] >= len(stack):
+                        paren_indices.pop()
+                    at_cmd_pos = False
+                    prefix_state = ""
+                    cur_depth = len(stack)
+                    if not top_level_ops_only and (
+                        max_yield_depth is None or cur_depth <= max_yield_depth
+                    ):
+                        cur_top = stack[-1] if stack else ""
+                        yield ("close", i, i + 1, "}", prev_depth, cur_depth, False, cur_top)
+                    prev_was_escaped = False
+                    i += 1
+                    continue
+                prev_was_escaped = False
+                i += 1
+                continue
+
+            # Shell comment outside quotes: skip to newline without altering nesting state.
+            if (
+                ch == "#"
+                and not prev_was_escaped
+                and (i == 0 or text[i - 1] in (" ", "\t", "\n", ";", "&", "|", "("))
+            ):
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl
+                prev_was_escaped = False
+                continue
+
+            if ch == "$" and i + 1 < n and text[i + 1] == "{":
+                prev_depth = len(stack)
+                stack.append("${")
+                at_cmd_pos = False
+                prefix_state = ""
+                if not top_level_ops_only and (
+                    max_yield_depth is None or prev_depth <= max_yield_depth
+                ):
+                    yield ("open", i, i + 2, "${", prev_depth, len(stack), False, "${")
+                prev_was_escaped = False
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                prev_depth = len(stack)
+                stack.append("$(")
+                paren_indices.append(len(stack) - 1)
+                at_cmd_pos = True
+                prefix_state = ""
+                if not top_level_ops_only and (
+                    max_yield_depth is None or prev_depth <= max_yield_depth
+                ):
+                    yield ("open", i, i + 2, "$(", prev_depth, len(stack), True, "$(")
+                prev_was_escaped = False
+                i += 2
+                continue
+            if ch == "$":
+                at_cmd_pos = False
+                prefix_state = ""
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch == "(":
+                prev_depth = len(stack)
+                prev_top = stack[-1] if stack else ""
+                was_cmd = at_cmd_pos
+                is_array = (
+                    i > 0
+                    and text[i - 1] == "="
+                    and not prev_was_escaped
+                    and prev_top not in ("case_pat", "[[")
+                )
+                if is_array or prev_top == "=(":
+                    stack.append("=(")
+                    at_cmd_pos = False
+                    opened_tok = "=("
+                else:
+                    stack.append("(")
+                    if prev_top not in ("case_pat", "[["):
+                        at_cmd_pos = True
+                    opened_tok = "("
+                paren_indices.append(len(stack) - 1)
+                prefix_state = ""
+                if not top_level_ops_only and (
+                    max_yield_depth is None or prev_depth <= max_yield_depth
+                ):
+                    yield (
+                        "open",
+                        i,
+                        i + 1,
+                        opened_tok,
+                        prev_depth,
+                        len(stack),
+                        was_cmd,
+                        opened_tok,
+                    )
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch == ")":
+                prev_depth = len(stack)
+                entered_case_body = False
+                if stack and stack[-1] in ("$(", "=("):
+                    popped_p = stack.pop()
+                    if popped_p == "$(" and stack and stack[-1] == "dq":
+                        stack.pop()
+                        in_double = True
+                    at_cmd_pos = False
+                elif stack and stack[-1] == "(":
+                    stack.pop()
+                    if stack and stack[-1] == "case_pat":
+                        stack[-1] = "case_body"
+                        at_cmd_pos = True
+                        entered_case_body = True
+                    elif stack and stack[-1] in ("[[", "=("):
+                        at_cmd_pos = False
+                    else:
+                        at_cmd_pos = True
+                elif stack and stack[-1] == "case_pat":
+                    stack[-1] = "case_body"
+                    at_cmd_pos = True
+                    entered_case_body = True
+                elif paren_indices:
+                    # O(1) amortized unwind to nearest matching paren opener.
+                    while paren_indices and paren_indices[-1] >= len(stack):
+                        paren_indices.pop()
+                    if paren_indices:
+                        match_idx = paren_indices.pop()
+                        matched_kind = stack[match_idx]
+                        del stack[match_idx:]
+                        if matched_kind == "$(" and stack and stack[-1] == "dq":
+                            stack.pop()
+                            in_double = True
+                        if matched_kind in ("$(", "=("):
+                            at_cmd_pos = False
+                        elif stack and stack[-1] == "case_pat":
+                            stack[-1] = "case_body"
+                            at_cmd_pos = True
+                            entered_case_body = True
+                        elif stack and stack[-1] in ("[[", "=("):
+                            at_cmd_pos = False
+                        else:
+                            at_cmd_pos = True
+                    else:
+                        at_cmd_pos = True
+                else:
+                    at_cmd_pos = True
+                while paren_indices and paren_indices[-1] >= len(stack):
+                    paren_indices.pop()
+                prefix_state = ""
+                cur_depth = len(stack)
+                if not top_level_ops_only and (
+                    max_yield_depth is None
+                    or prev_depth <= max_yield_depth
+                    or cur_depth <= max_yield_depth
+                ):
+                    cur_top = stack[-1] if stack else ""
+                    yield (
+                        "paren_close",
+                        i,
+                        i + 1,
+                        ")",
+                        prev_depth,
+                        cur_depth,
+                        entered_case_body,
+                        cur_top,
+                    )
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch == "\n":
+                if not (stack and stack[-1] == "=("):
+                    at_cmd_pos = True
+                prefix_state = ""
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch in (" ", "\t", "\r"):
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch in ("<", ">"):
+                at_cmd_pos = False
+                prefix_state = ""
+                prev_was_escaped = False
+                i += 1
+                continue
+            if ch == ";":
+                prev_depth = len(stack)
+                op = ";"
+                op_len = 1
+                if stack and stack[-1] == "case_body":
+                    if text[i : i + 3] == ";;&":
+                        stack[-1] = "case_pat"
+                        op = ";;&"
+                        op_len = 3
+                    elif text[i : i + 2] in (";;", ";&"):
+                        stack[-1] = "case_pat"
+                        op = text[i : i + 2]
+                        op_len = 2
+                if not (stack and stack[-1] == "=("):
+                    at_cmd_pos = True
+                prefix_state = ""
+                prev_was_escaped = False
+                if (prev_depth == 0) or (
+                    not top_level_ops_only
+                    and (max_yield_depth is None or prev_depth <= max_yield_depth)
+                ):
+                    cur_top = stack[-1] if stack else ""
+                    yield ("op", i, i + op_len, op, prev_depth, len(stack), True, cur_top)
+                i += op_len
+                continue
+            if ch == "|":
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
+                if prev_ch == ">":
+                    at_cmd_pos = False
+                    prefix_state = ""
+                    prev_was_escaped = False
+                    i += 1
+                    continue
+                prev_depth = len(stack)
+                if next_ch == "|":
+                    op = "||"
+                    op_len = 2
+                    if not (stack and stack[-1] in ("[[", "=(")):
+                        at_cmd_pos = True
+                else:
+                    op = "|&" if next_ch == "&" else "|"
+                    op_len = len(op)
+                    if not (stack and stack[-1] in ("case_pat", "[[", "=(")):
+                        at_cmd_pos = True
+                prefix_state = ""
+                prev_was_escaped = False
+                if (prev_depth == 0) or (
+                    not top_level_ops_only
+                    and (max_yield_depth is None or prev_depth <= max_yield_depth)
+                ):
+                    cur_top = stack[-1] if stack else ""
+                    yield ("op", i, i + op_len, op, prev_depth, len(stack), True, cur_top)
+                i += op_len
+                continue
             if ch == "&":
-                prev_ch = line[i - 1] if i > 0 else ""
-                next_ch = line[i + 1] if i + 1 < n else ""
+                prev_ch = text[i - 1] if i > 0 else ""
+                next_ch = text[i + 1] if i + 1 < n else ""
                 if next_ch == "&":
-                    seg = "".join(buf).strip()
-                    if seg:
-                        parts.append(seg)
-                    buf = []
+                    prev_depth = len(stack)
+                    if not (stack and stack[-1] in ("[[", "=(")):
+                        at_cmd_pos = True
+                    prefix_state = ""
+                    prev_was_escaped = False
+                    if (prev_depth == 0) or (
+                        not top_level_ops_only
+                        and (max_yield_depth is None or prev_depth <= max_yield_depth)
+                    ):
+                        cur_top = stack[-1] if stack else ""
+                        yield ("op", i, i + 2, "&&", prev_depth, len(stack), True, cur_top)
                     i += 2
                     continue
                 if prev_ch not in ("|", ">", "<") and next_ch != ">":
-                    seg = "".join(buf).strip()
-                    if seg:
-                        parts.append(seg)
-                    buf = []
+                    prev_depth = len(stack)
+                    if not (stack and stack[-1] == "=("):
+                        at_cmd_pos = True
+                    prefix_state = ""
+                    prev_was_escaped = False
+                    if (prev_depth == 0) or (
+                        not top_level_ops_only
+                        and (max_yield_depth is None or prev_depth <= max_yield_depth)
+                    ):
+                        cur_top = stack[-1] if stack else ""
+                        yield ("op", i, i + 1, "&", prev_depth, len(stack), True, cur_top)
                     i += 1
                     continue
-        buf.append(ch)
-        i += 1
-    seg = "".join(buf).strip()
+                at_cmd_pos = False
+                prefix_state = ""
+                prev_was_escaped = False
+                i += 1
+                continue
+
+            # Read contiguous unquoted word token.
+            j = i
+            while j < n and text[j] not in _SHELL_WORD_STOP_CHARS:
+                j += 1
+            word = text[i:j]
+            left_ok = not prev_was_escaped and (
+                i == 0 or text[i - 1] in _SHELL_DELIM_CHARS
+            )
+            right_ok = j == n or text[j] in _SHELL_DELIM_CHARS
+            if left_ok and right_ok:
+                prev_depth = len(stack)
+                prev_top = stack[-1] if stack else ""
+                was_cmd = at_cmd_pos
+                at_cmd_pos, prefix_state = _apply_shell_word_state(
+                    word,
+                    stack,
+                    at_cmd_pos,
+                    prefix_state,
+                    next_ch=(text[j] if j < n else ""),
+                )
+                if not top_level_ops_only:
+                    cur_depth = len(stack)
+                    cur_top = stack[-1] if stack else ""
+                    if (
+                        (
+                            max_yield_depth is None
+                            or prev_depth <= max_yield_depth
+                            or cur_depth <= max_yield_depth
+                        )
+                        and (
+                            cur_depth != prev_depth
+                            or cur_top != prev_top
+                            or (was_cmd and word in _SHELL_CLAUSE_KEYWORDS)
+                        )
+                    ):
+                        yield (
+                            "word",
+                            i,
+                            j,
+                            word,
+                            prev_depth,
+                            cur_depth,
+                            was_cmd,
+                            cur_top,
+                        )
+            else:
+                at_cmd_pos = False
+                prefix_state = ""
+            prev_was_escaped = False
+            i = j
+    finally:
+        if quote_state is not None:
+            if in_single:
+                quote_state[0] = "'"
+            elif in_ansi_single:
+                quote_state[0] = "$'"
+            elif in_double:
+                quote_state[0] = '"'
+            elif in_backtick:
+                quote_state[0] = "`"
+            else:
+                quote_state[0] = ""
+
+
+def _split_shell_top_level(text: str, *, mode: str) -> list[str]:
+    """Split a shell string on top-level command separators (`mode="commands"`)
+    or pipeline operators (`mode="pipeline"`) in a single O(n) pass."""
+    if mode == "commands":
+        if ";" not in text and "&" not in text and "|" not in text:
+            s = text.strip()
+            return [s] if s else []
+        split_ops = (";", "&&", "||", "&")
+    else:
+        if "|" not in text:
+            s = text.strip()
+            return [s] if s else []
+        split_ops = ("|", "|&")
+
+    parts: list[str] = []
+    seg_start = 0
+    for kind, tok_start, tok_end, tok, prev_depth, _cur, _flag, _top in _iter_shell_events(
+        text, top_level_ops_only=True
+    ):
+        if kind == "op" and prev_depth == 0 and tok in split_ops:
+            seg = text[seg_start:tok_start].strip()
+            if seg:
+                parts.append(seg)
+            seg_start = tok_end
+    seg = text[seg_start:].strip()
     if seg:
         parts.append(seg)
     return parts
 
 
+def _split_shell_commands(line: str) -> list[str]:
+    """Split a logical shell line on unquoted top-level `&&`, `||`, `;`, and
+    single `&` (preserving `|&`, `&>`, `>&\\d`, `<&\\d`, parenthesized groups,
+    brace command groups `{ ...; }`, and compound blocks `if`/`for`/`while`/
+    `until`/`case`) in O(n) time."""
+    return _split_shell_top_level(line, mode="commands")
+
+
 def _split_pipeline_stages(cmd: str) -> list[str]:
-    """Split a command on unquoted top-level `|` or `|&` (never `||`) in O(n) time."""
-    stages: list[str] = []
-    buf: list[str] = []
-    i = 0
-    n = len(cmd)
-    in_single = False
-    in_ansi_single = False
-    in_double = False
-    in_backtick = False
-    paren_depth = 0
-    escape = False
-    while i < n:
-        ch = cmd[i]
-        if escape:
-            buf.append(ch)
-            escape = False
-            i += 1
-            continue
-        if in_single:
-            buf.append(ch)
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_ansi_single:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == "'":
-                in_ansi_single = False
-            i += 1
-            continue
-        if in_double:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            buf.append(ch)
-            if ch == "\\":
-                escape = True
-            elif ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-        if ch == "\\":
-            buf.append(ch)
-            escape = True
-            i += 1
-            continue
-        if ch == "$" and i + 1 < n and cmd[i + 1] == "'":
-            in_ansi_single = True
-            buf.append("$'")
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "`":
-            in_backtick = True
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == "(":
-            paren_depth += 1
-            buf.append(ch)
-            i += 1
-            continue
-        if ch == ")" and paren_depth > 0:
-            paren_depth -= 1
-            buf.append(ch)
-            i += 1
-            continue
-        if paren_depth == 0 and ch == "|":
-            if i > 0 and cmd[i - 1] == ">":
-                buf.append("|")
-                i += 1
-                continue
-            if i + 1 < n and cmd[i + 1] == "|":
-                buf.append("||")
-                i += 2
-                continue
-            stage = "".join(buf).strip()
-            if stage:
-                stages.append(stage)
-            buf = []
-            i += 2 if (i + 1 < n and cmd[i + 1] == "&") else 1
-            continue
-        buf.append(ch)
-        i += 1
-    stage = "".join(buf).strip()
-    if stage:
-        stages.append(stage)
-    return stages
+    """Split a command on unquoted top-level `|` or `|&` (never `||`, `>|`, or
+    pipes nested inside subshells, brace groups, or compound blocks) in O(n)
+    time."""
+    return _split_shell_top_level(cmd, mode="pipeline")
+
+
+def _extract_compound_clauses(stage: str) -> list[str]:
+    """If `stage` is a shell compound command (`(...)`, `{ ...; }`, `if...fi`,
+    `while`/`until`/`for`/`select`/`do...done`, `case...esac`), return its
+    inner command clauses in a single O(n) pass; otherwise return `[]`."""
+    s = stage.strip()
+    if not s:
+        return []
+    for _ in range(4):
+        m = _COMPOUND_PREFIX_RE.match(s)
+        if not m:
+            break
+        s = s[m.end() :].lstrip()
+    if not s:
+        return []
+
+    n = len(s)
+    if s[0] == "(":
+        stripped = _strip_outer_grouping_parens(s)
+        if stripped != s:
+            return [stripped] if stripped else []
+        opener = "("
+        k = 1
+        stack = ["("]
+        at_cmd_pos = True
+        recording = True
+    else:
+        k = 0
+        while k < n and s[k] not in _SHELL_WORD_STOP_CHARS:
+            k += 1
+        opener = s[:k]
+        if opener not in _COMPOUND_OPEN_KEYWORDS:
+            return []
+        if opener == "{":
+            if k < n and s[k] not in _BRACE_OPEN_FOLLOW_CHARS:
+                return []
+            stack = ["{"]
+            at_cmd_pos = True
+            recording = True
+        else:
+            if k < n and s[k] not in _SHELL_DELIM_CHARS:
+                return []
+            if opener == "if":
+                stack = ["if"]
+                at_cmd_pos = True
+                recording = True
+            elif opener in ("while", "until"):
+                stack = ["loop_head"]
+                at_cmd_pos = True
+                recording = True
+            elif opener in ("for", "select"):
+                stack = ["for_head"]
+                at_cmd_pos = False
+                recording = False
+            elif opener == "do":
+                stack = ["loop_body"]
+                at_cmd_pos = True
+                recording = True
+            else:  # case
+                stack = ["case_head"]
+                at_cmd_pos = False
+                recording = False
+
+    clauses: list[str] = []
+    clause_start = k
+    for kind, tok_start, tok_end, tok, prev_depth, cur_depth, flag, cur_top in _iter_shell_events(
+        s,
+        start=k,
+        stack=stack,
+        at_cmd_pos=at_cmd_pos,
+        stop_when_empty=True,
+        max_yield_depth=1,
+    ):
+        if opener == "(":
+            if kind == "paren_close" and cur_depth == 0:
+                if recording:
+                    seg = s[clause_start:tok_start].strip()
+                    if seg:
+                        clauses.append(seg)
+                    recording = False
+                break
+        elif opener == "{":
+            if kind == "word" and tok == "}" and cur_depth == 0:
+                if recording:
+                    seg = s[clause_start:tok_start].strip()
+                    if seg:
+                        clauses.append(seg)
+                    recording = False
+                break
+        elif opener == "if":
+            if kind == "word" and prev_depth == 1 and flag and tok in ("then", "elif", "else"):
+                seg = s[clause_start:tok_start].strip()
+                if seg:
+                    clauses.append(seg)
+                clause_start = tok_end
+            elif kind == "word" and tok == "fi" and cur_depth == 0:
+                seg = s[clause_start:tok_start].strip()
+                if seg:
+                    clauses.append(seg)
+                recording = False
+                break
+        elif opener in ("while", "until"):
+            if kind == "word" and prev_depth == 1 and flag and tok == "do":
+                seg = s[clause_start:tok_start].strip()
+                if seg:
+                    clauses.append(seg)
+                clause_start = tok_end
+            elif kind == "word" and tok == "done" and cur_depth == 0:
+                seg = s[clause_start:tok_start].strip()
+                if seg:
+                    clauses.append(seg)
+                recording = False
+                break
+        elif opener in ("for", "select"):
+            if not recording and kind == "word" and prev_depth == 1 and flag and tok in ("do", "{"):
+                recording = True
+                clause_start = tok_end
+            elif kind == "word" and tok in ("done", "}") and cur_depth == 0:
+                if recording:
+                    seg = s[clause_start:tok_start].strip()
+                    if seg:
+                        clauses.append(seg)
+                    recording = False
+                break
+        elif opener == "do":
+            if kind == "word" and tok == "done" and cur_depth == 0:
+                seg = s[clause_start:tok_start].strip()
+                if seg:
+                    clauses.append(seg)
+                recording = False
+                break
+        elif opener == "case":
+            if kind == "paren_close" and cur_depth == 1 and flag:
+                recording = True
+                clause_start = tok_end
+            elif kind == "op" and prev_depth == 1 and tok in (";;&", ";;", ";&") and cur_top == "case_pat":
+                if recording:
+                    seg = s[clause_start:tok_start].strip()
+                    if seg:
+                        clauses.append(seg)
+                    recording = False
+            elif kind == "word" and tok == "esac" and cur_depth == 0:
+                if recording:
+                    seg = s[clause_start:tok_start].strip()
+                    if seg:
+                        clauses.append(seg)
+                    recording = False
+                break
+
+    if stack and recording:
+        seg = s[clause_start:].strip()
+        if seg:
+            clauses.append(seg)
+    return clauses
 
 
 def _extract_nested_fragments(text: str) -> list[tuple[str, bool]]:
@@ -1862,6 +2505,940 @@ def _stage_has_proc_sub_shell_exec(stage: str) -> bool:
     return False
 
 
+def _extract_executable_substitutions(stage: str) -> list[tuple[str, bool]]:
+    """Extract command/process substitutions (`$(...)`, `` `...` ``, `<(...)`)
+    outside single quotes as `(inner, is_proc_sub)` pairs in a single O(n) pass."""
+    if "$(" not in stage and "`" not in stage and "<(" not in stage:
+        return []
+    subs: list[tuple[str, bool]] = []
+    i = 0
+    n = len(stage)
+    in_single = False
+    in_ansi_single = False
+    in_double = False
+    escape = False
+    while i < n:
+        ch = stage[i]
+        if escape:
+            escape = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_ansi_single:
+            if ch == "\\":
+                escape = True
+            elif ch == "'":
+                in_ansi_single = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            i += 1
+            continue
+        if not in_double and ch == "$" and i + 1 < n and stage[i + 1] == "'":
+            in_ansi_single = True
+            i += 2
+            continue
+        if not in_double and ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "`":
+            j = i + 1
+            esc = False
+            while j < n:
+                c = stage[j]
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == "`":
+                    break
+                j += 1
+            inner = stage[i + 1 : j].strip()
+            if inner:
+                subs.append((inner, False))
+            i = j + 1 if j < n else n
+            continue
+        if (ch == "$" or (not in_double and ch == "<")) and i + 1 < n and stage[i + 1] == "(":
+            is_proc = ch == "<"
+            j = i + 2
+            depth = 1
+            in_s = False
+            in_d = False
+            esc = False
+            while j < n and depth > 0:
+                c = stage[j]
+                if esc:
+                    esc = False
+                elif in_s:
+                    if c == "'":
+                        in_s = False
+                elif in_d:
+                    if c == "\\":
+                        esc = True
+                    elif c == '"':
+                        in_d = False
+                elif c == "\\":
+                    esc = True
+                elif c == "'":
+                    in_s = True
+                elif c == '"':
+                    in_d = True
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            inner = stage[i + 2 : j].strip()
+            if inner:
+                subs.append((inner, is_proc))
+            i = j + 1 if j < n else n
+            continue
+        i += 1
+    return subs
+
+
+_INERT_STACK_FRAMES = frozenset({"for_head", "case_head", "case_pat", "=(", "[["})
+
+
+def _iter_leaf_commands(text: str) -> Iterator[str]:
+    """Yield leaf simple-command segments inside `text` in a single O(n) pass,
+    stripping compound wrapper syntax (`{`, `}`, `(`, `)`, `if`/`then`/`elif`/
+    `else`/`fi`, `while`/`until`/`do`/`done`, `for`/`select` headers, `case`
+    headers/patterns/`esac`) and skipping inert contexts (`=(...)`, `[[...]]`,
+    `${...}`). Handles arbitrary nesting depth in strictly O(n) time."""
+    stack: list[str] = []
+    inert_flags: list[bool] = []
+    seg_start = 0
+    in_inert = False
+    for kind, tok_start, tok_end, tok, prev_d, cur_d, flag, cur_top in _iter_shell_events(
+        text, stack=stack
+    ):
+        # Keep `inert_flags` synchronized with `stack` in O(1) amortized time.
+        if cur_d > prev_d:
+            for idx_new in range(prev_d, cur_d):
+                frame = stack[idx_new]
+                if frame == "$(":
+                    inert_flags.append(False)
+                elif frame in _INERT_STACK_FRAMES:
+                    inert_flags.append(True)
+                else:
+                    inert_flags.append(inert_flags[-1] if inert_flags else False)
+        elif cur_d < prev_d:
+            del inert_flags[cur_d:]
+        if cur_d > 0:
+            # Recompute top frame inertness (handles both in-place transitions like
+            # `for_head` -> `{` / `case_pat` -> `case_body` and pop+transition on `(pat)`).
+            frame = stack[-1]
+            if frame == "$(":
+                inert_flags[-1] = False
+            elif frame in _INERT_STACK_FRAMES:
+                inert_flags[-1] = True
+            else:
+                inert_flags[-1] = inert_flags[-2] if cur_d >= 2 else False
+
+        if kind == "open" and tok == "${":
+            continue
+        if kind == "close" and tok == "}":
+            continue
+        if cur_top == "${":
+            continue
+        was_inert = in_inert
+        next_inert = inert_flags[-1] if inert_flags else False
+        if not was_inert:
+            if kind in ("op", "open", "paren_close") or (kind == "word" and flag):
+                seg = text[seg_start:tok_start].strip()
+                if seg:
+                    yield seg
+                seg_start = tok_end
+        elif not next_inert:
+            seg_start = tok_end
+        in_inert = next_inert
+    if not in_inert:
+        seg = text[seg_start:].strip()
+        if seg:
+            yield seg
+
+
+def _stage_contains_curl_or_wget(stage: str, *, _depth: int = 0) -> bool:
+    """Return True iff `stage` invokes curl/wget directly, at any depth inside
+    a compound command (`{ ...; }`, `(...)`, `if`/`for`/`while`/`until`/
+    `case`), or inside an executable command/process substitution (`$(...)`,
+    `` `...` ``, `<(...)`) in single-pass O(n) time."""
+    if "curl" not in stage and "wget" not in stage:
+        return False
+    if _stage_starts_with_curl_or_wget(stage):
+        return True
+    for leaf in _iter_leaf_commands(stage):
+        if "curl" not in leaf and "wget" not in leaf:
+            continue
+        if _stage_starts_with_curl_or_wget(leaf):
+            return True
+        if _depth < 3 and ("$(" in leaf or "`" in leaf or "<(" in leaf):
+            for sub, _is_proc in _extract_executable_substitutions(leaf):
+                if sub != leaf and _stage_contains_curl_or_wget(sub, _depth=_depth + 1):
+                    return True
+    return False
+
+
+def _stage_contains_shell_exec(stage: str) -> bool:
+    """Return True iff `stage` invokes a shell/interpreter directly, via
+    `>(shell)`, or at any depth inside a compound command (`{ ...; }`, `(...)`,
+    `if`, `while`, etc.) in single-pass O(n) time."""
+    if _stage_starts_with_shell_exec(stage) or _stage_has_proc_sub_shell_exec(stage):
+        return True
+    for leaf in _iter_leaf_commands(stage):
+        if _stage_starts_with_shell_exec(leaf) or _stage_has_proc_sub_shell_exec(leaf):
+            return True
+    return False
+
+
+def _stage_executes_non_pipe_download(stage: str) -> bool:
+    """Return True iff `stage` feeds a downloader (including compound-wrapped
+    downloaders) into a shell/interpreter without a top-level pipe via process
+    substitution `<(...)`, inline `-c`/`-e`/`--eval` code flags, here-strings
+    `<<<`, `eval`, or output process substitution `> >(...)`."""
+    if "curl" not in stage and "wget" not in stage:
+        return False
+    if ">(" in stage and _stage_has_proc_sub_shell_exec(stage) and _stage_contains_curl_or_wget(stage):
+        return True
+    if "$(" not in stage and "`" not in stage and "<(" not in stage:
+        return False
+    tokens, _inputs = _peel_command_prefixes(_tokenize_shell_stage(stage))
+    if not tokens:
+        return False
+    cmd = _clean_cmd_token(tokens[0])
+    is_interp = _is_interpreter(tokens[0])
+    is_source = cmd in ("source", ".")
+    if not (is_interp or is_source):
+        return False
+    cmd_base = _cmd_basename_if_bare_or_abs(tokens[0])
+    subs = _extract_executable_substitutions(stage)
+    if not subs:
+        return False
+    if cmd_base == "eval":
+        return any(_stage_contains_curl_or_wget(sub) for sub, _p in subs)
+    # Process substitution `<(...)` fed to any interpreter or `source`/`.`
+    if any(_stage_contains_curl_or_wget(sub) for sub, is_proc in subs if is_proc):
+        return True
+    if not is_interp:
+        return False
+    # Here-string `<<< ...` fed to any interpreter
+    hs_idx = stage.find("<<<")
+    if hs_idx != -1:
+        hs_subs = _extract_executable_substitutions(stage[hs_idx + 3 :])
+        if any(_stage_contains_curl_or_wget(sub) for sub, _p in hs_subs):
+            return True
+    # Inline code flags `-c` / `-e` / `--eval` before the first positional arg
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if _REDIRECT_OP_RE.match(tok):
+            idx += 2
+            continue
+        if not tok.startswith("-"):
+            break
+        is_code_flag = (
+            tok in ("-c", "-e", "--eval")
+            or (
+                not tok.startswith("--")
+                and len(tok) >= 2
+                and tok[1:].isalpha()
+                and tok[-1] in ("c", "e")
+            )
+        )
+        if is_code_flag and idx + 1 < len(tokens):
+            arg_subs = _extract_executable_substitutions(tokens[idx + 1])
+            if any(_stage_contains_curl_or_wget(sub) for sub, _p in arg_subs):
+                return True
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _slice_until_cmd_terminator(text: str, start: int) -> str:
+    """Return `text[start:end]` up to the first top-level command terminator
+    (`;`, `&&`, `||`, `&`) or unmatched closer without rescanning the tail of
+    long lines."""
+    n = len(text)
+    j = start
+    while j < n and text[j] in (" ", "\t", "\r"):
+        j += 1
+    if j >= n or text[j] in (";", "&", "}", ")", "\n") or text[j : j + 2] == "||":
+        return ""
+    for kind, tok_start, _tok_end, tok, prev_depth, _cur, _flag, _top in _iter_shell_events(
+        text, start=j, top_level_ops_only=True
+    ):
+        if kind == "op" and prev_depth == 0 and tok in (";", "&&", "||", "&"):
+            return text[j:tok_start]
+    return text[j:]
+
+
+def _trailing_stdout_redirect_target(text: str, start: int = 0) -> str | None:
+    """Extract a stdout redirection target (`> file`, `>| file`, `1> file`,
+    `&> file`) immediately following a closing compound token before any
+    command terminator or pipe."""
+    if text.find(">", start) == -1:
+        return None
+    head = _slice_until_cmd_terminator(text, start)
+    if not head or ">" not in head:
+        return None
+    # Stop before any top-level pipe `|` (redirection applies to the compound block itself)
+    pipe_stages = _split_pipeline_stages("x " + head)
+    redir_part = pipe_stages[0][2:] if pipe_stages else head
+    if ">" not in redir_part:
+        return None
+    rest_stdout_only = _NON_STDOUT_FD_REDIRECT_RE.sub(" ", redir_part)
+    m = _STDOUT_REDIRECT_RE.search(rest_stdout_only)
+    if not m:
+        return None
+    target = _strip_outer_quotes(m.group(1))
+    if not target or target in ("-", "/dev/null"):
+        return None
+    return target
+
+
+def _extract_compound_redirect_target(seg: str) -> str | None:
+    """If `seg` is a compound command (`{ ...; }`, `if ... fi`, `for ... done`,
+    etc.) containing curl/wget whose outer stdout is redirected to a file
+    (`if true; then curl ...; fi > i.sh`), return the output target filename."""
+    if ">" not in seg or ("curl" not in seg and "wget" not in seg):
+        return None
+    s = seg.strip()
+    for _ in range(4):
+        m = _COMPOUND_PREFIX_RE.match(s)
+        if not m:
+            break
+        s = s[m.end() :].lstrip()
+    if not s:
+        return None
+    n = len(s)
+    if s[0] == "(":
+        k = 1
+        stack = ["("]
+        at_cmd_pos = True
+    else:
+        k = 0
+        while k < n and s[k] not in _SHELL_WORD_STOP_CHARS:
+            k += 1
+        opener = s[:k]
+        if opener not in _COMPOUND_OPEN_KEYWORDS:
+            return None
+        if opener == "{":
+            if k < n and s[k] not in _BRACE_OPEN_FOLLOW_CHARS:
+                return None
+            stack = ["{"]
+            at_cmd_pos = True
+        else:
+            if k < n and s[k] not in _SHELL_DELIM_CHARS:
+                return None
+            if opener == "if":
+                stack = ["if"]
+                at_cmd_pos = True
+            elif opener in ("while", "until"):
+                stack = ["loop_head"]
+                at_cmd_pos = True
+            elif opener in ("for", "select"):
+                stack = ["for_head"]
+                at_cmd_pos = False
+            elif opener == "do":
+                stack = ["loop_body"]
+                at_cmd_pos = True
+            else:
+                stack = ["case_head"]
+                at_cmd_pos = False
+
+    close_end = -1
+    for _kind, _ts, tok_end, _tok, _pd, cur_depth, _flag, _top in _iter_shell_events(
+        s,
+        start=k,
+        stack=stack,
+        at_cmd_pos=at_cmd_pos,
+        stop_when_empty=True,
+        max_yield_depth=1,
+    ):
+        if cur_depth == 0:
+            close_end = tok_end
+            break
+    if close_end == -1 or close_end >= n:
+        return None
+    target = _trailing_stdout_redirect_target(s, close_end)
+    if target is not None and _stage_contains_curl_or_wget(s[:close_end]):
+        return target
+    return None
+
+
+def _collect_compound_download_targets(
+    seg: str, downloaded: _DownloadTargetIndex
+) -> None:
+    """Collect download targets from curl/wget invocations nested at any depth
+    inside a compound command segment in a single O(n) pass."""
+    if "curl" not in seg and "wget" not in seg:
+        return
+    if (
+        "wget" not in seg
+        and ">" not in seg
+        and not _CURL_DOWNLOAD_HINT_RE.search(seg)
+    ):
+        return
+    outer_target = _extract_compound_redirect_target(seg)
+    if outer_target is not None:
+        downloaded.add(outer_target)
+    for leaf in _iter_leaf_commands(seg):
+        if "curl" not in leaf and "wget" not in leaf:
+            continue
+        target = _extract_download_target(leaf)
+        if target is not None:
+            downloaded.add(target)
+
+
+def _line_produces_curl_or_wget_stdout(clean: str) -> bool:
+    """Return True iff `clean` invokes curl/wget writing to stdout (not solely
+    to an explicit file output target) so an enclosing multiline compound block
+    piped to a shell would feed remote content to that shell."""
+    if "curl" not in clean and "wget" not in clean:
+        return False
+    for cmd in _split_shell_commands(clean):
+        if "curl" not in cmd and "wget" not in cmd:
+            continue
+        if _extract_download_target(cmd) is not None:
+            continue
+        for stage in _split_pipeline_stages(cmd):
+            if _stage_contains_curl_or_wget(stage):
+                return True
+    return False
+
+
+def _trailing_pipe_has_shell_exec(text: str, start: int = 0) -> bool:
+    """Return True iff the portion of a logical line immediately following a
+    closing compound token (`}`, `fi`, `done`, `esac`, `)`) pipes into a shell
+    or interpreter before any command terminator."""
+    head = _slice_until_cmd_terminator(text, start)
+    if not head or "|" not in head:
+        return False
+    stages = _split_pipeline_stages("x " + head)
+    if len(stages) < 2:
+        return False
+    return any(_stage_contains_shell_exec(st) for st in stages[1:])
+
+
+def _extract_heredocs(line: str, *, initial_quote: str = "") -> list[tuple[str, bool]]:
+    """Extract unquoted here-doc declarations (`<<EOF`, `<<-EOF`, `<<'EOF'`,
+    `<<"EOF"`, `<<$'EOF'`, `<<\\EOF`, `<<EOF#` — never `<<<` and never bit
+    shifts inside `$((...))`, `((...))`, `$[...]`, `a[...]`, `[[...]]`, or
+    `${...}`) as `(delimiter, strip_tabs)` tuples in O(n) time."""
+    if "<<" not in line:
+        return []
+    heredocs: list[tuple[str, bool]] = []
+    i = 0
+    n = len(line)
+    in_single = initial_quote == "'"
+    in_ansi_single = initial_quote == "$'"
+    in_double = initial_quote == '"'
+    in_backtick = initial_quote == "`"
+    escape = False
+    prev_was_escaped = False
+    # Track contexts where `<<` is a bit-shift/inert operator, not a here-doc:
+    # `"((", "$((", "$(", "${", "$[", "[", "[[", "dq"`
+    ctx_stack: list[str] = []
+
+    while i < n:
+        ch = line[i]
+        if escape:
+            escape = False
+            prev_was_escaped = True
+            i += 1
+            continue
+        if in_single:
+            prev_was_escaped = False
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_ansi_single:
+            prev_was_escaped = False
+            if ch == "\\":
+                escape = True
+            elif ch == "'":
+                in_ansi_single = False
+            i += 1
+            continue
+        if in_double:
+            prev_was_escaped = False
+            if ch == "\\":
+                escape = True
+                i += 1
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "$" and i + 2 < n and line[i + 1 : i + 3] == "((":
+                ctx_stack.append("dq")
+                ctx_stack.append("$((")
+                in_double = False
+                i += 3
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "(":
+                ctx_stack.append("dq")
+                ctx_stack.append("$(")
+                in_double = False
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "{":
+                ctx_stack.append("dq")
+                ctx_stack.append("${")
+                in_double = False
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "[":
+                ctx_stack.append("dq")
+                ctx_stack.append("$[")
+                in_double = False
+                i += 2
+                continue
+            if ch == "`":
+                ctx_stack.append("dq")
+                ctx_stack.append("`")
+                in_double = False
+                i += 1
+                continue
+            i += 1
+            continue
+        if in_backtick:
+            prev_was_escaped = False
+            if ch == "\\":
+                escape = True
+            elif ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "\\":
+            escape = True
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "'":
+            in_ansi_single = True
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == "`":
+            if ctx_stack and ctx_stack[-1] == "`":
+                ctx_stack.pop()
+                if ctx_stack and ctx_stack[-1] == "dq":
+                    ctx_stack.pop()
+                    in_double = True
+                prev_was_escaped = False
+                i += 1
+                continue
+            in_backtick = True
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == ";" and ctx_stack:
+            # Unclosed stray `[` or `[[` cannot span across a command terminator `;`
+            # into a subsequent here-doc (e.g. `echo [[; cat <<EOF`).
+            while ctx_stack and ctx_stack[-1] in ("[", "[["):
+                ctx_stack.pop()
+            prev_was_escaped = False
+            i += 1
+            continue
+        if (
+            ch == "#"
+            and not prev_was_escaped
+            and not (ctx_stack and ctx_stack[-1] == "${")
+            and (i == 0 or line[i - 1] in (" ", "\t", "\n", ";", "&", "|", "("))
+        ):
+            break
+
+        # Arithmetic / expansion / subscript openers
+        if ch == "$" and i + 2 < n and line[i + 1 : i + 3] == "((":
+            ctx_stack.append("$((")
+            prev_was_escaped = False
+            i += 3
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "(":
+            ctx_stack.append("$(")
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "{":
+            ctx_stack.append("${")
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and line[i + 1] == "[":
+            ctx_stack.append("$[")
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "(" and i + 1 < n and line[i + 1] == "(":
+            ctx_stack.append("((")
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "(" and ctx_stack and ctx_stack[-1] in ("((", "$((", "("):
+            ctx_stack.append("(")
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == ")" and ctx_stack:
+            if ctx_stack[-1] in ("((", "$((") and i + 1 < n and line[i + 1] == ")":
+                popped = ctx_stack.pop()
+                if popped == "$((" and ctx_stack and ctx_stack[-1] == "dq":
+                    ctx_stack.pop()
+                    in_double = True
+                prev_was_escaped = False
+                i += 2
+                continue
+            if ctx_stack[-1] in ("(", "$("):
+                popped = ctx_stack.pop()
+                if popped == "$(" and ctx_stack and ctx_stack[-1] == "dq":
+                    ctx_stack.pop()
+                    in_double = True
+                prev_was_escaped = False
+                i += 1
+                continue
+        if ch == "}" and ctx_stack and ctx_stack[-1] == "${":
+            ctx_stack.pop()
+            if ctx_stack and ctx_stack[-1] == "dq":
+                ctx_stack.pop()
+                in_double = True
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == "[" and i + 1 < n and line[i + 1] == "[":
+            ctx_stack.append("[[")
+            prev_was_escaped = False
+            i += 2
+            continue
+        if ch == "[" and i > 0 and (line[i - 1].isalnum() or line[i - 1] in ("_", "]")):
+            # Array subscript `a[1<<2]=3` is arithmetic context in bash.
+            ctx_stack.append("[")
+            prev_was_escaped = False
+            i += 1
+            continue
+        if ch == "]" and ctx_stack:
+            if ctx_stack[-1] == "[[" and i + 1 < n and line[i + 1] == "]":
+                ctx_stack.pop()
+                prev_was_escaped = False
+                i += 2
+                continue
+            if ctx_stack[-1] in ("$[", "["):
+                popped = ctx_stack.pop()
+                if popped == "$[" and ctx_stack and ctx_stack[-1] == "dq":
+                    ctx_stack.pop()
+                    in_double = True
+                prev_was_escaped = False
+                i += 1
+                continue
+
+        # Only treat `<<` as a here-doc when NOT inside arithmetic/subscript/expansion!
+        in_arith_or_inert = any(
+            fr in ("((", "$((", "$[", "[", "[[", "${") for fr in ctx_stack
+        )
+        if not in_arith_or_inert and ch == "<" and i + 1 < n and line[i + 1] == "<":
+            if i + 2 < n and line[i + 2] == "<":
+                prev_was_escaped = False
+                i += 3
+                continue
+            j = i + 2
+            strip_tabs = False
+            if j < n and line[j] == "-":
+                strip_tabs = True
+                j += 1
+            while j < n and line[j] in (" ", "\t"):
+                j += 1
+            delim_chars: list[str] = []
+            q_char = ""
+            esc_d = False
+            while j < n:
+                c = line[j]
+                if esc_d:
+                    delim_chars.append(c)
+                    esc_d = False
+                    j += 1
+                    continue
+                if q_char:
+                    if q_char != "'" and c == "\\":
+                        esc_d = True
+                    elif c == q_char:
+                        q_char = ""
+                    else:
+                        delim_chars.append(c)
+                    j += 1
+                    continue
+                if c in (" ", "\t", "\r", "\n", ";", "&", "|", "(", ")", "<", ">"):
+                    break
+                if c == "#" and not delim_chars:
+                    break
+                if c == "$" and j + 1 < n and line[j + 1] == "'":
+                    q_char = "'"
+                    j += 2
+                    continue
+                if c == "\\":
+                    esc_d = True
+                elif c in ("'", '"'):
+                    q_char = c
+                else:
+                    delim_chars.append(c)
+                j += 1
+            delim = "".join(delim_chars)
+            if delim:
+                heredocs.append((delim, strip_tabs))
+            prev_was_escaped = False
+            i = j
+            continue
+        prev_was_escaped = False
+        i += 1
+    return heredocs
+
+
+def _update_multiline_compound_blocks(
+    clean: str,
+    line_no: int,
+    open_blocks: list[list[Any]],
+    quote_state: list[str],
+    downloaded: _DownloadTargetIndex,
+    *,
+    matched_curl: bool,
+    matched_b64: bool,
+) -> list[tuple[str, int, str]]:
+    """Track open shell compound blocks and multi-line quote state across
+    logical lines so:
+    - multi-line `{ ... }`, `if ... fi`, `for`/`while`/`until ... done`,
+      `case ... esac`, and `(...)` blocks piped to a shell (including when the
+      download appears on the closing line) are caught;
+    - multi-line compound blocks redirected to a file (`{ ... } > i.sh`) register
+      the output target in `downloaded`;
+    - multi-line compound sinks (`curl ... | {\\nbash\\n}`, `curl ... | while ...`)
+      catch interpreters inside the sink block."""
+    if (
+        not open_blocks
+        and not quote_state[0]
+        and "{" not in clean
+        and "(" not in clean
+        and "'" not in clean
+        and '"' not in clean
+        and "`" not in clean
+        and not _COMPOUND_LINE_HINT_RE.search(clean)
+    ):
+        return []
+
+    hits: list[tuple[str, int, str]] = []
+
+    # Stack entry format: `[kind, has_curl, has_b64, sink_curl, sink_b64, from_prior]`.
+    work: list[list[Any]] = [
+        [b[0], b[1], b[2], b[3], b[4], True] for b in open_blocks
+    ]
+    kind_stack: list[str] = [b[0] for b in open_blocks]
+    seg_start = 0
+    first_redir_end = -1
+
+    def _record_segment(seg_text: str) -> tuple[bool, bool]:
+        nonlocal matched_curl, matched_b64
+        s = seg_text.strip()
+        if not s:
+            return False, False
+        seg_curl = _line_produces_curl_or_wget_stdout(s)
+        seg_b64 = _has_b64_decode_stage(s)
+        if work:
+            if any(entry[3] for entry in work) and not matched_curl and _stage_contains_shell_exec(s):
+                hits.append(("remote_exec_pipe_to_shell", line_no, clean))
+                matched_curl = True
+            if any(entry[4] for entry in work) and not matched_b64 and _stage_contains_shell_exec(s):
+                hits.append(("base64_decoded_exec", line_no, clean))
+                matched_b64 = True
+        return seg_curl, seg_b64
+
+    def _sync_after_step(
+        kind: str,
+        tok_start: int,
+        tok_end: int,
+        tok: str,
+        prev_len: int,
+        flag: bool,
+        cur_top: str,
+    ) -> None:
+        nonlocal matched_curl, matched_b64, seg_start, first_redir_end
+        cur_len = len(kind_stack)
+        if kind == "paren_close" and flag and cur_top == "case_body":
+            # Finished a `case` pattern `pat)`: discard pattern text, start arm body.
+            if cur_len > 0 and len(work) == cur_len:
+                work[-1][0] = cur_top
+            seg_start = tok_end
+            return
+        if kind == "op" and tok in (";;&", ";;", ";&") and cur_top == "case_pat":
+            # Finished a `case` arm body on this line: record downloads/sinks before `;;`.
+            seg_curl, seg_b64 = _record_segment(clean[seg_start:tok_start])
+            if work:
+                work[-1][1] = work[-1][1] or seg_curl
+                work[-1][2] = work[-1][2] or seg_b64
+                if len(work) == cur_len:
+                    work[-1][0] = cur_top
+            seg_start = tok_end
+            return
+        if cur_len > prev_len:
+            for new_kind in kind_stack[prev_len:]:
+                if len(work) < 128:
+                    work.append([new_kind, False, False, False, False, False])
+        elif cur_len < prev_len:
+            # Evaluate any download/sink on this line immediately preceding the closing token!
+            seg_curl, seg_b64 = _record_segment(clean[seg_start:tok_start])
+            seg_start = tok_end
+            popped_count = prev_len - cur_len
+            for idx_pop in range(popped_count):
+                if not work:
+                    break
+                _pkind, p_curl, p_b64, _ps_curl, _ps_b64, from_prior = work.pop()
+                if idx_pop == 0:
+                    p_curl = p_curl or seg_curl
+                    p_b64 = p_b64 or seg_b64
+                if from_prior and (p_curl or p_b64):
+                    if _trailing_pipe_has_shell_exec(clean, tok_end):
+                        if p_curl and not matched_curl:
+                            hits.append(("remote_exec_pipe_to_shell", line_no, clean))
+                            matched_curl = True
+                        if p_b64 and not matched_b64:
+                            hits.append(("base64_decoded_exec", line_no, clean))
+                            matched_b64 = True
+                    else:
+                        if p_curl:
+                            redir_target = _trailing_stdout_redirect_target(clean, tok_end)
+                            if redir_target is not None:
+                                downloaded.add(redir_target)
+                                if first_redir_end == -1:
+                                    first_redir_end = tok_end
+                        if work:
+                            work[-1][1] = work[-1][1] or p_curl
+                            work[-1][2] = work[-1][2] or p_b64
+                elif work:
+                    work[-1][1] = work[-1][1] or p_curl
+                    work[-1][2] = work[-1][2] or p_b64
+        elif cur_len > 0 and len(work) == cur_len:
+            work[-1][0] = cur_top
+
+    if not open_blocks:
+        # No prior-line block can close on this line; scan without mid-line yields
+        # and persist whatever compound openers remain open at end of line.
+        for _ev in _iter_shell_events(
+            clean,
+            start=0,
+            stack=kind_stack,
+            at_cmd_pos=True,
+            stop_when_empty=False,
+            top_level_ops_only=True,
+            quote_state=quote_state,
+        ):
+            pass
+        work = [[k, False, False, False, False, False] for k in kind_stack[:128]]
+    else:
+        for kind, tok_start, tok_end, tok, prev_depth, cur_depth, flag, cur_top in _iter_shell_events(
+            clean,
+            start=0,
+            stack=kind_stack,
+            at_cmd_pos=True,
+            stop_when_empty=False,
+            quote_state=quote_state,
+        ):
+            if (
+                cur_depth != prev_depth
+                or (kind == "paren_close" and flag and cur_top == "case_body")
+                or (kind == "op" and tok in (";;&", ";;", ";&") and cur_top == "case_pat")
+                or (cur_depth > 0 and len(work) == cur_depth and work[-1][0] != cur_top)
+            ):
+                _sync_after_step(kind, tok_start, tok_end, tok, prev_depth, flag, cur_top)
+
+    # Check ONCE per line (avoiding O(closers * len) rescans) if any newly
+    # redirected compound output target is executed later on this same closing line.
+    if first_redir_end != -1 and not matched_curl:
+        tail_cmds = _split_shell_commands("x " + clean[first_redir_end:])
+        for extra_cmd in tail_cmds[1:]:
+            exec_t = _match_stage_executes_target(
+                _split_pipeline_stages(extra_cmd),
+                downloaded,
+            )
+            if exec_t is not None:
+                hits.append(
+                    (
+                        "remote_exec_pipe_to_shell",
+                        line_no,
+                        f"download-then-exec {exec_t}",
+                    )
+                )
+                matched_curl = True
+                break
+
+    # Persist compound blocks plus `dq`, `$(`, `${`, `` ` ``, and `=(` across
+    # lines so multi-line `"$(...)"`, `"${...}"`, ``"`...`"``, and `x=(...)`
+    # balance cleanly on their closing line (e.g. `)"` / `}"`). Only drop
+    # unclosed single-line `[[` frames.
+    persisted: list[list[Any]] = []
+    for entry in work:
+        if entry[0] == "[[":
+            if persisted:
+                persisted[-1][1] = persisted[-1][1] or entry[1]
+                persisted[-1][2] = persisted[-1][2] or entry[2]
+            continue
+        persisted.append([entry[0], entry[1], entry[2], entry[3], entry[4]])
+
+    if persisted:
+        rem = clean[seg_start:].strip()
+        if rem:
+            # Check if this line is inside an active multiline sink (e.g. `curl ... | {\n bash \n}`)
+            if not matched_curl and any(b[3] for b in persisted) and _stage_contains_shell_exec(rem):
+                hits.append(("remote_exec_pipe_to_shell", line_no, clean))
+                matched_curl = True
+            if not matched_b64 and any(b[4] for b in persisted) and _stage_contains_shell_exec(rem):
+                hits.append(("base64_decoded_exec", line_no, clean))
+                matched_b64 = True
+            if _line_produces_curl_or_wget_stdout(rem):
+                persisted[-1][1] = True
+            if _has_b64_decode_stage(rem):
+                persisted[-1][2] = True
+
+        # Detect newly opened multiline compound sink (`curl ... | {`, `curl ... | if ...`,
+        # `curl ... | while ...`, `base64 -d | {`, etc.) on this line!
+        if len(persisted) > len(open_blocks) and "|" in clean:
+            line_cmds = _split_shell_commands(clean)
+            if line_cmds:
+                sink_stages = _split_pipeline_stages(line_cmds[-1])
+                if len(sink_stages) >= 2:
+                    upstream = sink_stages[:-1]
+                    if any(_stage_contains_curl_or_wget(st) for st in upstream):
+                        persisted[-1][3] = True
+                    if any(_has_b64_decode_stage(st) for st in upstream):
+                        persisted[-1][4] = True
+
+    open_blocks[:] = persisted[:64]
+    return hits
+
+
 def _find_code_eval_b64(line: str) -> str | None:
     """Strictly O(n) detector for Python/JS eval/exec/Function wrapping
     b64decode(), atob(), or Buffer.from(..., 'base64')."""
@@ -1963,6 +3540,12 @@ def _extract_download_target(segment: str) -> str | None:
     """
     clean_seg = _strip_shell_comment(segment).strip()
     if not clean_seg:
+        return None
+    if (
+        "wget" not in clean_seg
+        and ">" not in clean_seg
+        and not _CURL_DOWNLOAD_HINT_RE.search(clean_seg)
+    ):
         return None
     tokens, _inputs = _peel_command_prefixes(_tokenize_shell_stage(clean_seg))
     if not tokens:
@@ -2593,18 +4176,14 @@ def _scan_fragment_for_exec(
                 seen_b64_stage = False
                 for stage in stages:
                     if seen_curl_stage and not matched_curl:
-                        if _stage_starts_with_shell_exec(
-                            stage
-                        ) or _stage_has_proc_sub_shell_exec(stage):
+                        if _stage_contains_shell_exec(stage):
                             hits.append(("remote_exec_pipe_to_shell", line_no, cmd))
                             matched_curl = True
                     if seen_b64_stage and not matched_b64:
-                        if _stage_starts_with_shell_exec(
-                            stage
-                        ) or _stage_has_proc_sub_shell_exec(stage):
+                        if _stage_contains_shell_exec(stage):
                             hits.append(("base64_decoded_exec", line_no, cmd))
                             matched_b64 = True
-                    if not seen_curl_stage and _stage_starts_with_curl_or_wget(stage):
+                    if not seen_curl_stage and _stage_contains_curl_or_wget(stage):
                         seen_curl_stage = True
                     if not seen_b64_stage and _has_b64_decode_stage(stage):
                         seen_b64_stage = True
@@ -2617,28 +4196,50 @@ def _scan_fragment_for_exec(
                 hits.append(("remote_exec_pipe_to_shell", line_no, m.group(0)))
                 matched_curl = True
                 break
+        if not matched_curl and ("$(" in clean or "`" in clean or "<(" in clean or ">(" in clean):
+            for cmd in commands:
+                if "curl" not in cmd and "wget" not in cmd:
+                    continue
+                for stage in _split_pipeline_stages(cmd):
+                    if _stage_executes_non_pipe_download(stage):
+                        hits.append(("remote_exec_pipe_to_shell", line_no, cmd))
+                        matched_curl = True
+                        break
+                if matched_curl:
+                    break
 
     # 3. Download-then-execute tracking and O(1) indexed matching
+    clauses_by_idx: dict[int, list[str]] = {}
     if not matched_curl and (has_dl_tool or downloaded):
-        for seg in commands:
-            target = _extract_download_target(seg) if has_dl_tool else None
+        for idx_seg, seg in enumerate(commands):
+            seg_clauses = _extract_compound_clauses(seg)
+            clauses_by_idx[idx_seg] = seg_clauses
+            if seg_clauses and ">" not in seg:
+                target = None
+            else:
+                target = _extract_download_target(seg) if has_dl_tool else None
+                if target is None and has_dl_tool and seg_clauses:
+                    target = _extract_compound_redirect_target(seg)
             if target is not None:
                 downloaded.add(target)
-            elif downloaded:
-                stages = _split_pipeline_stages(seg)
-                exec_target = _match_stage_executes_target(
-                    stages, downloaded, allow_direct_exec=allow_direct_exec
-                )
-                if exec_target is not None:
-                    hits.append(
-                        (
-                            "remote_exec_pipe_to_shell",
-                            line_no,
-                            f"download-then-exec {exec_target}",
-                        )
+            else:
+                if has_dl_tool and seg_clauses:
+                    _collect_compound_download_targets(seg, downloaded)
+                if downloaded:
+                    stages = _split_pipeline_stages(seg)
+                    exec_target = _match_stage_executes_target(
+                        stages, downloaded, allow_direct_exec=allow_direct_exec
                     )
-                    matched_curl = True
-                    break
+                    if exec_target is not None:
+                        hits.append(
+                            (
+                                "remote_exec_pipe_to_shell",
+                                line_no,
+                                f"download-then-exec {exec_target}",
+                            )
+                        )
+                        matched_curl = True
+                        break
 
     # 4. Non-pipe base64-decoded exec patterns (strictly O(n))
     if not matched_b64:
@@ -2652,12 +4253,71 @@ def _scan_fragment_for_exec(
                 hits.append(("base64_decoded_exec", line_no, code_hit))
                 matched_b64 = True
 
-    # 5. Recurse into embedded quoted strings, `$(...)`, backticks, and `(...)`
-    max_depth = 1 if len(fragment) > 16384 else 3
-    if depth < max_depth and (not matched_curl or not matched_b64):
-        for sub, is_subshell in _extract_nested_fragments(fragment):
-            if sub == fragment:
+    # 5. Recurse into compound command clauses and embedded quoted/subshell fragments
+    # Deduplicate across both loops so nested `({ ... })` never branches exponentially.
+    # When nesting depth or line-length caps truncate a compound block that contains
+    # a real download, a shell/interpreter, and a pipe/substitution/redirection, fail CLOSED.
+    max_depth = 1 if len(fragment) > 4096 else 5
+    seen_subs: set[str] = {fragment, clean}
+    if not matched_curl or not matched_b64:
+        for idx_seg, seg in enumerate(commands):
+            seg_clauses = clauses_by_idx.get(idx_seg)
+            if seg_clauses is None:
+                seg_clauses = _extract_compound_clauses(seg)
+            if not seg_clauses:
                 continue
+            if depth >= max_depth:
+                if (
+                    not matched_curl
+                    and _stage_contains_curl_or_wget(seg)
+                    and _stage_contains_shell_exec(seg)
+                    and (
+                        "|" in seg
+                        or "$(" in seg
+                        or "`" in seg
+                        or "<(" in seg
+                        or ">" in seg
+                    )
+                ):
+                    hits.append(("remote_exec_pipe_to_shell", line_no, seg[:200]))
+                    matched_curl = True
+                if (
+                    not matched_b64
+                    and _has_b64_decode_stage(seg)
+                    and _stage_contains_shell_exec(seg)
+                    and ("|" in seg or "$(" in seg or "`" in seg or "<(" in seg)
+                ):
+                    hits.append(("base64_decoded_exec", line_no, seg[:200]))
+                    matched_b64 = True
+                continue
+            for clause in seg_clauses:
+                if clause in seen_subs:
+                    continue
+                seen_subs.add(clause)
+                if not downloaded and not _has_exec_trigger(clause):
+                    continue
+                sub_hits, matched_curl, matched_b64 = _scan_fragment_for_exec(
+                    clause,
+                    line_no,
+                    is_js_like=False,
+                    downloaded=downloaded,
+                    depth=depth + 1,
+                    matched_curl=matched_curl,
+                    matched_b64=matched_b64,
+                    allow_direct_exec=True,
+                )
+                hits.extend(sub_hits)
+                if matched_curl and matched_b64:
+                    break
+            if matched_curl and matched_b64:
+                break
+
+    nested_max_depth = 1 if len(fragment) > 4096 else 3
+    if depth < nested_max_depth and (not matched_curl or not matched_b64):
+        for sub, is_subshell in _extract_nested_fragments(fragment):
+            if sub in seen_subs:
+                continue
+            seen_subs.add(sub)
             if not downloaded and not _has_exec_trigger(sub):
                 continue
             sub_hits, matched_curl, matched_b64 = _scan_fragment_for_exec(
@@ -2677,15 +4337,108 @@ def _scan_fragment_for_exec(
     return hits, matched_curl, matched_b64
 
 
-def _scan_text_for_exec_patterns(
-    text: str, *, is_js_like: bool = False
-) -> list[tuple[str, int, str]]:
-    """Return [(signal_id, line_no, snippet)] for every dangerous exec match."""
-    hits: list[tuple[str, int, str]] = []
-    logical_lines = _collapse_continuations(text, is_js_like=is_js_like)
-    downloaded = _DownloadTargetIndex()
+def _collapse_shell_lines(text: str) -> list[tuple[int, str, bool, bool]]:
+    """Collapse backslash/pipe/boolean continuations into logical lines for the
+    multi-line compound-block tracker while identifying here-doc bodies on RAW
+    lines BEFORE continuation joining so here-doc body lines ending in `|`,
+    `&&`, or `\\` never merge onto the closing delimiter line.
 
-    for line_no, line in logical_lines:
+    Persists `q_stack` (including `dq`, `$(`, `${`, `` ` ``) alongside
+    `q_state` across lines so multi-line `"$(...)"` / `"${...}"` close cleanly.
+
+    Returns `[(line_no, logical_line, is_heredoc_body, is_heredoc_end)]`."""
+    raw_lines = text.splitlines()
+    result: list[tuple[int, str, bool, bool]] = []
+    buf: list[str] = []
+    start_line = 1
+    pending_heredocs: list[tuple[str, bool]] = []
+    q_state: list[str] = [""]
+    q_stack: list[str] = []
+
+    for idx, line in enumerate(raw_lines, start=1):
+        if pending_heredocs and not buf:
+            delim, strip_tabs = pending_heredocs[0]
+            candidate = (line.lstrip("\t") if strip_tabs else line).rstrip("\r\n")
+            if candidate == delim:
+                pending_heredocs.pop(0)
+                result.append((idx, line, True, True))
+            else:
+                result.append((idx, line, True, False))
+            continue
+
+        if not buf:
+            start_line = idx
+        stripped = line.strip()
+        rstripped = line.rstrip()
+        if not q_state[0] and not stripped.startswith("#"):
+            if rstripped.endswith("\\"):
+                buf.append(rstripped[:-1] + " ")
+                continue
+            if (
+                rstripped.endswith("|")
+                or rstripped.endswith("|&")
+                or rstripped.endswith("&&")
+                or rstripped.endswith("||")
+            ):
+                buf.append(rstripped + " ")
+                continue
+        buf.append(line)
+        logical = "".join(buf)
+        buf = []
+        result.append((start_line, logical, False, False))
+
+        # Track here-docs and persistent quote/expansion stack on completed normal shell lines.
+        prev_q = q_state[0]
+        if (
+            prev_q
+            or q_stack
+            or "'" in logical
+            or '"' in logical
+            or "`" in logical
+            or "$(" in logical
+            or "${" in logical
+        ):
+            for _ev in _iter_shell_events(
+                logical, stack=q_stack, top_level_ops_only=True, quote_state=q_state
+            ):
+                pass
+            if len(q_stack) > 128:
+                del q_stack[128:]
+        if "<<" in logical:
+            pending_heredocs.extend(_extract_heredocs(logical, initial_quote=prev_q))
+
+    if buf:
+        result.append((start_line, "".join(buf), False, False))
+    return result
+
+
+def _scan_text_for_exec_patterns(
+    text: str, *, is_js_like: bool = False, is_shell_like: bool = True
+) -> list[tuple[str, int, str]]:
+    """Return [(signal_id, line_no, snippet)] for every dangerous exec match.
+
+    Pass 1 runs per-line scanning (`_scan_fragment_for_exec` +
+    `_coarse_scan_line`) over `_collapse_continuations(text)` unconditionally so
+    continuation/quote/here-doc heuristics can never regress single-line or
+    multi-line continuation coverage relative to the baseline scanner.
+
+    Pass 2 (shell/workflow surfaces only) runs multi-line compound-block
+    tracking (`_update_multiline_compound_blocks`) over `_collapse_shell_lines`
+    with raw-line here-doc isolation and persistent quote/`dq`/`$(`/`${` state.
+
+    Known static single-pass limits:
+    - Indirect shell function call graphs (e.g. `f() { ...; }; f | bash`).
+    - Multi-line compound blocks nested inside multi-line quoted code
+      (e.g. `bash -c '\\n{\\n...\\n} | bash\\n'`).
+    - Here-doc headers whose command line continues across a trailing pipe
+      directly into the first body line (e.g. `cat <<'EOF' |\\n...`)."""
+    hits: list[tuple[str, int, str]] = []
+    downloaded = _DownloadTargetIndex()
+    matched_curl_lines: set[int] = set()
+    matched_b64_lines: set[int] = set()
+
+    # Pass 1: unconditional per-line scan over `_collapse_continuations`.
+    for line_no, line in _collapse_continuations(text, is_js_like=is_js_like):
         stripped = line.strip()
         if not stripped or _is_comment_line(stripped, is_js_like=is_js_like):
             continue
@@ -2705,15 +4458,114 @@ def _scan_text_for_exec_patterns(
             clean_for_coarse = (
                 stripped if is_js_like else _strip_shell_comment(stripped).strip()
             )
-            hits.extend(
-                _coarse_scan_line(
-                    clean_for_coarse,
+            coarse_hits = _coarse_scan_line(
+                clean_for_coarse,
+                line_no,
+                downloaded,
+                matched_curl=mc,
+                matched_b64=mb,
+            )
+            hits.extend(coarse_hits)
+            for sig_id, _ln, _snip in coarse_hits:
+                if sig_id == "remote_exec_pipe_to_shell":
+                    mc = True
+                elif sig_id == "base64_decoded_exec":
+                    mb = True
+        if mc:
+            matched_curl_lines.add(line_no)
+        if mb:
+            matched_b64_lines.add(line_no)
+
+    # Pass 2: multi-line compound-block tracker over raw-line-aware `_collapse_shell_lines`.
+    # Every multi-line compound hit requires >=2 non-empty lines and a pipe (`|`)
+    # or stdout redirect (`>`) somewhere in the text.
+    if not (is_shell_like and not is_js_like):
+        return hits
+    if ("|" not in text and ">" not in text) or len(text.strip().splitlines()) < 2:
+        return hits
+
+    open_blocks: list[list[Any]] = []
+    quote_state: list[str] = [""]
+    hd_open_blocks: list[list[Any]] = []
+    hd_quote_state: list[str] = [""]
+    block_downloaded = _DownloadTargetIndex()
+
+    for line_no, line, is_hd_body, is_hd_end in _collapse_shell_lines(text):
+        if is_hd_end:
+            hd_open_blocks.clear()
+            hd_quote_state[0] = ""
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        is_comment = stripped.startswith("#")
+        mc = line_no in matched_curl_lines
+        mb = line_no in matched_b64_lines
+
+        # If a prior multi-line compound redirect (e.g. `{\nCURL\n} > i.sh`)
+        # registered a target in `block_downloaded`, check whether this line
+        # executes that target.
+        if block_downloaded and not mc and not is_comment:
+            clean_exec = _strip_shell_comment(stripped).strip()
+            if clean_exec:
+                for seg in _split_shell_commands(clean_exec):
+                    exec_t = _match_stage_executes_target(
+                        _split_pipeline_stages(seg), block_downloaded
+                    )
+                    if exec_t is not None:
+                        hits.append(
+                            (
+                                "remote_exec_pipe_to_shell",
+                                line_no,
+                                f"download-then-exec {exec_t}",
+                            )
+                        )
+                        matched_curl_lines.add(line_no)
+                        mc = True
+                        break
+
+        if is_hd_body:
+            hd_in_q = bool(hd_quote_state[0])
+            if not hd_in_q and is_comment:
+                continue
+            hd_clean = stripped if hd_in_q else _strip_shell_comment(stripped).strip()
+            if hd_clean:
+                ml_hits = _update_multiline_compound_blocks(
+                    hd_clean,
                     line_no,
-                    downloaded,
+                    hd_open_blocks,
+                    hd_quote_state,
+                    block_downloaded,
                     matched_curl=mc,
                     matched_b64=mb,
                 )
-            )
+                for sig_id, ln, snip in ml_hits:
+                    hits.append((sig_id, ln, snip))
+                    if sig_id == "remote_exec_pipe_to_shell":
+                        matched_curl_lines.add(ln)
+                    elif sig_id == "base64_decoded_exec":
+                        matched_b64_lines.add(ln)
+        else:
+            in_q = bool(quote_state[0])
+            if not in_q and is_comment:
+                continue
+            block_clean = stripped if in_q else _strip_shell_comment(stripped).strip()
+            if block_clean:
+                ml_hits = _update_multiline_compound_blocks(
+                    block_clean,
+                    line_no,
+                    open_blocks,
+                    quote_state,
+                    block_downloaded,
+                    matched_curl=mc,
+                    matched_b64=mb,
+                )
+                for sig_id, ln, snip in ml_hits:
+                    hits.append((sig_id, ln, snip))
+                    if sig_id == "remote_exec_pipe_to_shell":
+                        matched_curl_lines.add(ln)
+                    elif sig_id == "base64_decoded_exec":
+                        matched_b64_lines.add(ln)
     return hits
 
 
@@ -2757,7 +4609,9 @@ def signal_remote_exec_or_obfuscated_shell(change: FileChange) -> list[Finding]:
     if not (yaml_surface or is_script(change.path)):
         return []
 
-    is_js_like = PurePosixPath(change.path).suffix.lower() in _JS_EXTENSIONS
+    suffix = PurePosixPath(change.path).suffix.lower()
+    is_js_like = suffix in _JS_EXTENSIONS
+    is_shell_like = yaml_surface or suffix not in _NON_SHELL_SCRIPT_EXTENSIONS
 
     if yaml_surface:
         head_hits: list[tuple[str, int | None, str]] = []
@@ -2765,7 +4619,7 @@ def signal_remote_exec_or_obfuscated_shell(change: FileChange) -> list[Finding]:
             _parse_workflow(change.head_content), composite=composite
         ):
             for sig_id, _rel_line, snippet in _scan_text_for_exec_patterns(
-                block, is_js_like=False
+                block, is_js_like=False, is_shell_like=True
             ):
                 head_hits.append(
                     (sig_id, _find_line_in(change.head_content, snippet.split()[0]), snippet)
@@ -2775,20 +4629,24 @@ def signal_remote_exec_or_obfuscated_shell(change: FileChange) -> list[Finding]:
             _parse_workflow(change.base_content), composite=composite
         ):
             for sig_id, _rel_line, snippet in _scan_text_for_exec_patterns(
-                block, is_js_like=False
+                block, is_js_like=False, is_shell_like=True
             ):
                 base_counter[(sig_id, snippet)] += 1
     else:
         head_hits = [
             (sig_id, line_no, snippet)
             for sig_id, line_no, snippet in _scan_text_for_exec_patterns(
-                change.head_content, is_js_like=is_js_like
+                change.head_content,
+                is_js_like=is_js_like,
+                is_shell_like=is_shell_like,
             )
         ]
         base_counter = Counter()
         if change.base_content is not None:
             for sig_id, _line_no, snippet in _scan_text_for_exec_patterns(
-                change.base_content, is_js_like=is_js_like
+                change.base_content,
+                is_js_like=is_js_like,
+                is_shell_like=is_shell_like,
             ):
                 base_counter[(sig_id, snippet)] += 1
 
